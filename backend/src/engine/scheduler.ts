@@ -67,7 +67,7 @@ function registerCronRule(rule: {
   userId: string;
   trigger: string;
   action: string;
-  amount: number;
+  amount: string;
   isPercentage: boolean;
   memo: string | null;
   publicKey: string;
@@ -87,7 +87,7 @@ function registerCronRule(rule: {
       userId: rule.userId,
       publicKey: rule.publicKey,
       ruleId: rule.id,
-      amount: rule.isPercentage ? 0 : rule.amount, // percentage cron rules need live balance — skip for now
+      amount: rule.isPercentage ? "0" : rule.amount, // percentage cron rules need live balance — skip for now
       isPercentage: rule.isPercentage,
       action: rule.action,
       memo: rule.memo,
@@ -132,7 +132,7 @@ async function syncCronSchedules() {
         userId: rule.userId as string,
         trigger: rule.trigger as string,
         action: rule.action as string,
-        amount: parseFloat(String(rule.amount)),
+        amount: String(rule.amount),
         isPercentage: rule.isPercentage as boolean,
         memo: rule.memo as string | null,
         publicKey: rule.publicKey as string,

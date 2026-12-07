@@ -89,7 +89,7 @@ export interface CronJobData {
   userId: string;
   publicKey: string;
   ruleId: string;
-  amount: number;
+  amount: string | number;
   isPercentage: boolean;
   action: string;
   memo: string | null;

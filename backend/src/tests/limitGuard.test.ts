@@ -179,4 +179,71 @@ describe("Spending Limit Guard (Fail-Closed & TOCTOU Prevention)", () => {
       expect(spend.dailySpendXLM).toBe(30);
     });
   });
+
+  describe("BigInt Base-Unit Precision (Issue #223)", () => {
+    it("avoids IEEE-754 drift on 0.1 + 0.1 + 0.1 === 0.3 boundary", async () => {
+      // In IEEE-754 float math, 0.1 + 0.1 + 0.1 === 0.30000000000000004 > 0.3.
+      // Pure BigInt stroop math must allow all three 0.1 XLM spends and block +1 stroop.
+      const r1 = await checkSpendingLimit(USER_ID, "0.1", "0.3", null);
+      const r2 = await checkSpendingLimit(USER_ID, "0.1", "0.3", null);
+      const r3 = await checkSpendingLimit(USER_ID, "0.1", "0.3", null);
+      expect(r1.allowed).toBe(true);
+      expect(r2.allowed).toBe(true);
+      expect(r3.allowed).toBe(true);
+
+      const spend = await getCurrentSpend(USER_ID);
+      expect(spend.dailySpendBaseUnits).toBe(3_000_000n);
+      expect(spend.dailySpendFormatted).toBe("0.3000000");
+
+      // One extra dust stroop (0.0000001) must be blocked cleanly and rolled back
+      const r4 = await checkSpendingLimit(USER_ID, "0.0000001", "0.3", null);
+      expect(r4.allowed).toBe(false);
+      expect(r4.reason).toContain("Daily limit of 0.3 XLM reached");
+      expect(r4.reason).toContain("attempted 0.0000001 XLM");
+
+      const afterRollback = await getCurrentSpend(USER_ID);
+      expect(afterRollback.dailySpendBaseUnits).toBe(3_000_000n);
+    });
+
+    it("enforces exact 1-stroop dust amounts and pre-scaled BigInt limits", async () => {
+      // Limit of 2 stroops (0.0000002 XLM)
+      const r1 = await checkSpendingLimit(USER_ID, 1n, 2n, null);
+      const r2 = await checkSpendingLimit(USER_ID, 1n, 2n, null);
+      const r3 = await checkSpendingLimit(USER_ID, 1n, 2n, null);
+
+      expect(r1.allowed).toBe(true);
+      expect(r2.allowed).toBe(true);
+      expect(r3.allowed).toBe(false);
+
+      const spend = await getCurrentSpend(USER_ID);
+      expect(spend.dailySpendBaseUnits).toBe(2n);
+      expect(spend.dailySpendFormatted).toBe("0.0000002");
+
+      await rollbackSpend(USER_ID, 1n);
+      const afterRollback = await getCurrentSpend(USER_ID);
+      expect(afterRollback.dailySpendBaseUnits).toBe(1n);
+    });
+
+    it("tracks exact 19.99 XLM without 19.99 * 10_000_000 float drift", async () => {
+      const res = await checkSpendingLimit(USER_ID, "19.99", "19.99", null);
+      expect(res.allowed).toBe(true);
+
+      const spend = await getCurrentSpend(USER_ID);
+      expect(spend.dailySpendBaseUnits).toBe(199_900_000n);
+      expect(spend.dailySpendFormatted).toBe("19.9900000");
+    });
+
+    it("fails closed if a base-unit amount exceeds Redis safe-integer range", async () => {
+      // 18-decimal huge value > Number.MAX_SAFE_INTEGER
+      const res = await checkSpendingLimit(
+        USER_ID,
+        100_000_000_000_000_000_000n,
+        200_000_000_000_000_000_000n,
+        null,
+        18
+      );
+      expect(res.allowed).toBe(false);
+      expect(res.reason).toContain("failing closed");
+    });
+  });
 });

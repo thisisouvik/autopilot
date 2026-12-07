@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * Spending Limit Guard
  *
@@ -8,18 +7,36 @@
  * Key pattern: limit:{userId}:daily:{YYYY-MM-DD}
  *              limit:{userId}:weekly:{YYYY-WW}
  *
- * Values are stored in Lumens (XLM) × 10_000_000 (integer micro-XLM)
- * to avoid float precision issues.
+ * All limit math is performed purely in BigInt base units (default: Stellar
+ * stroops, 10^7 per XLM/USDC) to avoid IEEE-754 floating-point drift.
  */
 
 import { getRedis } from "../lib/redis";
+import {
+  STELLAR_DECIMALS,
+  DecimalInput,
+  coerceToBaseUnits,
+  fromBaseUnits,
+  parseOptionalBaseUnits,
+} from "../lib/money";
 
-const MICRO = 10_000_000; // 1 XLM = 10_000_000 micro-XLM
+const MAX_REDIS_SAFE_INT = BigInt(Number.MAX_SAFE_INTEGER);
+
+export type SpendAmountInput = DecimalInput | bigint;
 
 export interface LimitCheckResult {
   allowed: boolean;
   reason?: string;
   reserved?: boolean;
+}
+
+export interface CurrentSpendResult {
+  dailySpendXLM: number;
+  weeklySpendXLM: number;
+  dailySpendBaseUnits: bigint;
+  weeklySpendBaseUnits: bigint;
+  dailySpendFormatted: string;
+  weeklySpendFormatted: string;
 }
 
 function todayKey(userId: string): string {
@@ -37,8 +54,46 @@ function weekKey(userId: string): string {
   return `limit:${userId}:weekly:${now.getFullYear()}-W${String(week).padStart(2, "0")}`;
 }
 
+function toSafeRedisDelta(baseUnits: bigint): number {
+  const abs = baseUnits < 0n ? -baseUnits : baseUnits;
+  if (abs > MAX_REDIS_SAFE_INT) {
+    throw new RangeError(
+      `Base-unit value ${baseUnits.toString()} exceeds Redis INCRBY safe integer range`
+    );
+  }
+  return Number(baseUnits);
+}
+
+function parseRedisBigInt(raw: unknown): bigint {
+  if (typeof raw === "bigint") return raw;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw)) {
+      throw new RangeError(`Unsafe integer counter returned by Redis: ${raw}`);
+    }
+    return BigInt(raw);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^[+-]?\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+  }
+  return 0n;
+}
+
+function tryCoerceSpend(value: SpendAmountInput, decimals: number): bigint | null {
+  try {
+    return coerceToBaseUnits(value, decimals);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Check whether executing `amountXLM` is allowed under the user's limits.
+ * Check whether executing `amount` is allowed under the user's limits.
+ *
+ * Accepts either human-readable decimal strings/numbers (converted deterministically
+ * via `toBaseUnits`) or pre-scaled `bigint` base units.
  *
  * Remediation for Security & TOCTOU:
  * 1. Fail Closed: If dailyLimit or weeklyLimit is set and Redis is unreachable or throws,
@@ -50,15 +105,24 @@ function weekKey(userId: string): string {
  */
 export async function checkSpendingLimit(
   userId: string,
-  amountXLM: number,
-  dailyLimitXLM: number | null,
-  weeklyLimitXLM: number | null
+  amount: SpendAmountInput,
+  dailyLimit: SpendAmountInput | null,
+  weeklyLimit: SpendAmountInput | null,
+  decimals: number = STELLAR_DECIMALS
 ): Promise<LimitCheckResult> {
-  if (!userId || isNaN(amountXLM) || amountXLM <= 0) {
+  if (!userId) {
     return { allowed: true, reserved: false };
   }
 
-  const hasLimits = dailyLimitXLM !== null || weeklyLimitXLM !== null;
+  const amountBase = tryCoerceSpend(amount, decimals);
+  if (amountBase === null || amountBase <= 0n) {
+    return { allowed: true, reserved: false };
+  }
+
+  const dailyLimitBase = parseOptionalBaseUnits(dailyLimit, decimals);
+  const weeklyLimitBase = parseOptionalBaseUnits(weeklyLimit, decimals);
+  const hasLimits = dailyLimitBase !== null || weeklyLimitBase !== null;
+
   const redis = getRedis();
 
   // Fail-closed security rule:
@@ -76,16 +140,20 @@ export async function checkSpendingLimit(
     return { allowed: true, reserved: false };
   }
 
-  const microAmount = Math.round(amountXLM * MICRO);
   const dk = todayKey(userId);
   const wk = weekKey(userId);
 
   try {
+    const redisDelta = toSafeRedisDelta(amountBase);
+
     // Atomically increment cumulative counters (INCRBY) up front to avoid TOCTOU races
-    const [newDaily, newWeekly] = await Promise.all([
-      redis.incrby(dk, microAmount),
-      redis.incrby(wk, microAmount),
+    const [rawDaily, rawWeekly] = await Promise.all([
+      redis.incrby(dk, redisDelta),
+      redis.incrby(wk, redisDelta),
     ]);
+
+    const newDaily = parseRedisBigInt(rawDaily);
+    const newWeekly = parseRedisBigInt(rawWeekly);
 
     // Ensure TTL is set on tracking keys (25 hours for daily, 8 days for weekly)
     await Promise.all([
@@ -93,34 +161,32 @@ export async function checkSpendingLimit(
       redis.expire(wk, 60 * 60 * 24 * 8),
     ]);
 
-    // Evaluate daily limit
-    if (dailyLimitXLM !== null) {
-      const dailyMicroLimit = Math.round(dailyLimitXLM * MICRO);
-      if (newDaily > dailyMicroLimit) {
-        // Exceeded: atomically rollback reservation
-        await rollbackSpend(userId, amountXLM);
-        const spentToday = Math.max(0, newDaily - microAmount) / MICRO;
-        return {
-          allowed: false,
-          reason: `Daily limit of ${dailyLimitXLM} XLM reached (spent ${spentToday.toFixed(4)} XLM today, attempted ${amountXLM} XLM)`,
-          reserved: false,
-        };
-      }
+    // Evaluate daily limit purely in BigInt base units
+    if (dailyLimitBase !== null && newDaily > dailyLimitBase) {
+      await rollbackSpend(userId, amountBase, decimals);
+      const spentTodayBase = newDaily > amountBase ? newDaily - amountBase : 0n;
+      const limitLabel = fromBaseUnits(dailyLimitBase, decimals, { trimTrailingZeros: true });
+      const spentLabel = fromBaseUnits(spentTodayBase, decimals, { trimTrailingZeros: true });
+      const attemptLabel = fromBaseUnits(amountBase, decimals, { trimTrailingZeros: true });
+      return {
+        allowed: false,
+        reason: `Daily limit of ${limitLabel} XLM reached (spent ${spentLabel} XLM today, attempted ${attemptLabel} XLM)`,
+        reserved: false,
+      };
     }
 
-    // Evaluate weekly limit
-    if (weeklyLimitXLM !== null) {
-      const weeklyMicroLimit = Math.round(weeklyLimitXLM * MICRO);
-      if (newWeekly > weeklyMicroLimit) {
-        // Exceeded: atomically rollback reservation
-        await rollbackSpend(userId, amountXLM);
-        const spentThisWeek = Math.max(0, newWeekly - microAmount) / MICRO;
-        return {
-          allowed: false,
-          reason: `Weekly limit of ${weeklyLimitXLM} XLM reached (spent ${spentThisWeek.toFixed(4)} XLM this week, attempted ${amountXLM} XLM)`,
-          reserved: false,
-        };
-      }
+    // Evaluate weekly limit purely in BigInt base units
+    if (weeklyLimitBase !== null && newWeekly > weeklyLimitBase) {
+      await rollbackSpend(userId, amountBase, decimals);
+      const spentThisWeekBase = newWeekly > amountBase ? newWeekly - amountBase : 0n;
+      const limitLabel = fromBaseUnits(weeklyLimitBase, decimals, { trimTrailingZeros: true });
+      const spentLabel = fromBaseUnits(spentThisWeekBase, decimals, { trimTrailingZeros: true });
+      const attemptLabel = fromBaseUnits(amountBase, decimals, { trimTrailingZeros: true });
+      return {
+        allowed: false,
+        reason: `Weekly limit of ${limitLabel} XLM reached (spent ${spentLabel} XLM this week, attempted ${attemptLabel} XLM)`,
+        reserved: false,
+      };
     }
 
     // Within limits and atomically reserved
@@ -142,24 +208,30 @@ export async function checkSpendingLimit(
 /**
  * Rollback a reserved spend. Call if transaction execution fails on-chain.
  */
-export async function rollbackSpend(userId: string, amountXLM: number): Promise<void> {
-  if (!userId || isNaN(amountXLM) || amountXLM <= 0) return;
+export async function rollbackSpend(
+  userId: string,
+  amount: SpendAmountInput,
+  decimals: number = STELLAR_DECIMALS
+): Promise<void> {
+  if (!userId) return;
+
+  const amountBase = tryCoerceSpend(amount, decimals);
+  if (amountBase === null || amountBase <= 0n) return;
 
   const redis = getRedis();
   if (!redis) return;
 
-  const microAmount = Math.round(amountXLM * MICRO);
   const dk = todayKey(userId);
   const wk = weekKey(userId);
 
   try {
+    const redisDelta = toSafeRedisDelta(amountBase);
     const decr = (key: string, val: number) =>
-      typeof redis.decrby === "function" ? redis.decrby(key, val) : redis.incrby(key, -val);
+      typeof (redis as any).decrby === "function"
+        ? (redis as any).decrby(key, val)
+        : redis.incrby(key, -val);
 
-    await Promise.all([
-      decr(dk, microAmount),
-      decr(wk, microAmount),
-    ]);
+    await Promise.all([decr(dk, redisDelta), decr(wk, redisDelta)]);
   } catch (err: any) {
     console.error(`[LimitGuard] Failed to rollback spend for user ${userId}:`, err?.message);
   }
@@ -169,25 +241,32 @@ export async function rollbackSpend(userId: string, amountXLM: number): Promise<
  * Record a completed spend directly.
  * Kept for backward compatibility or when a spend was not pre-reserved via checkSpendingLimit.
  */
-export async function recordSpend(userId: string, amountXLM: number): Promise<void> {
-  if (!userId || isNaN(amountXLM) || amountXLM <= 0) return;
+export async function recordSpend(
+  userId: string,
+  amount: SpendAmountInput,
+  decimals: number = STELLAR_DECIMALS
+): Promise<void> {
+  if (!userId) return;
+
+  const amountBase = tryCoerceSpend(amount, decimals);
+  if (amountBase === null || amountBase <= 0n) return;
 
   const redis = getRedis();
   if (!redis) return;
 
-  const microAmount = Math.round(amountXLM * MICRO);
   const [dk, wk] = [todayKey(userId), weekKey(userId)];
 
   try {
+    const redisDelta = toSafeRedisDelta(amountBase);
     await Promise.all([
       redis
         .pipeline()
-        .incrby(dk, microAmount)
+        .incrby(dk, redisDelta)
         .expire(dk, 60 * 60 * 25)
         .exec(),
       redis
         .pipeline()
-        .incrby(wk, microAmount)
+        .incrby(wk, redisDelta)
         .expire(wk, 60 * 60 * 24 * 8)
         .exec(),
     ]);
@@ -197,31 +276,50 @@ export async function recordSpend(userId: string, amountXLM: number): Promise<vo
 }
 
 /**
- * Get current cumulative spend for today and this week in XLM.
+ * Get current cumulative spend for today and this week in exact base units and formatted decimals.
  */
-export async function getCurrentSpend(userId: string): Promise<{ dailySpendXLM: number; weeklySpendXLM: number }> {
+export async function getCurrentSpend(
+  userId: string,
+  decimals: number = STELLAR_DECIMALS
+): Promise<CurrentSpendResult> {
+  const zeroFormatted = fromBaseUnits(0n, decimals);
+  const empty: CurrentSpendResult = {
+    dailySpendXLM: 0,
+    weeklySpendXLM: 0,
+    dailySpendBaseUnits: 0n,
+    weeklySpendBaseUnits: 0n,
+    dailySpendFormatted: zeroFormatted,
+    weeklySpendFormatted: zeroFormatted,
+  };
+
   const redis = getRedis();
   if (!redis || !userId) {
-    return { dailySpendXLM: 0, weeklySpendXLM: 0 };
+    return empty;
   }
 
   try {
     const [rawDaily, rawWeekly] = await Promise.all([
-      redis.get<number>(todayKey(userId)),
-      redis.get<number>(weekKey(userId)),
+      redis.get<number | string>(todayKey(userId)),
+      redis.get<number | string>(weekKey(userId)),
     ]);
 
-    const parseVal = (v: any) => {
-      if (typeof v === "number") return Math.max(0, v / MICRO);
-      if (typeof v === "string") return Math.max(0, parseInt(v, 10) / MICRO);
-      return 0;
-    };
+    const dailyRaw = parseRedisBigInt(rawDaily);
+    const weeklyRaw = parseRedisBigInt(rawWeekly);
+    const dailySpendBaseUnits = dailyRaw > 0n ? dailyRaw : 0n;
+    const weeklySpendBaseUnits = weeklyRaw > 0n ? weeklyRaw : 0n;
+
+    const dailySpendFormatted = fromBaseUnits(dailySpendBaseUnits, decimals);
+    const weeklySpendFormatted = fromBaseUnits(weeklySpendBaseUnits, decimals);
 
     return {
-      dailySpendXLM: parseVal(rawDaily),
-      weeklySpendXLM: parseVal(rawWeekly),
+      dailySpendXLM: Number(dailySpendFormatted),
+      weeklySpendXLM: Number(weeklySpendFormatted),
+      dailySpendBaseUnits,
+      weeklySpendBaseUnits,
+      dailySpendFormatted,
+      weeklySpendFormatted,
     };
   } catch {
-    return { dailySpendXLM: 0, weeklySpendXLM: 0 };
+    return empty;
   }
 }

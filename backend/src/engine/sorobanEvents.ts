@@ -15,6 +15,7 @@
 
 import { rpc, scValToNative } from "@stellar/stellar-sdk";
 import { SOROBAN_RPC_URL, VAULT_CONTRACT_ID } from "../config/network";
+import { fromBaseUnits, STELLAR_DECIMALS } from "../lib/money";
 import { getDb } from "../lib/db";
 import { saveSorobanLedger, getSorobanLedger } from "../lib/redis";
 import { getVaultBalance } from "../stellar/vault";
@@ -114,10 +115,9 @@ export function parseContractEvent(event: any): ParsedSorobanEvent {
  * Format raw stroop amount (e.g. 10000000n -> "1.0000000")
  */
 function formatStroopAmount(raw: any): string {
-  if (raw === null || raw === undefined) return "0.0000000";
-  const num = typeof raw === "bigint" ? Number(raw) : Number(raw);
-  const units = num / 10000000;
-  return units.toFixed(7);
+  if (raw === null || raw === undefined) return fromBaseUnits(0n, STELLAR_DECIMALS);
+  const stroops = typeof raw === "bigint" ? raw : BigInt(String(raw));
+  return fromBaseUnits(stroops, STELLAR_DECIMALS);
 }
 
 /**

@@ -3,7 +3,7 @@ import { FastifyInstance } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
-import { STELLAR_DECIMALS, fromBaseUnits, toBaseUnits } from "../lib/money";
+import { STELLAR_DECIMALS, fromBaseUnits, hasNonZeroDigits, toBaseUnits } from "../lib/money";
 
 export default async function accountRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
@@ -70,7 +70,7 @@ export default async function accountRoutes(server: FastifyInstance) {
     if (dailyLimit !== undefined && dailyLimit !== null) {
       try {
         const parsed = toBaseUnits(dailyLimit, STELLAR_DECIMALS);
-        if (parsed < 0n) {
+        if (parsed < 0n || (parsed === 0n && hasNonZeroDigits(dailyLimit))) {
           return reply.status(400).send({ error: "dailyLimit must be a positive number or null" });
         }
         dailyLimit = fromBaseUnits(parsed, STELLAR_DECIMALS, { trimTrailingZeros: true });
@@ -83,7 +83,7 @@ export default async function accountRoutes(server: FastifyInstance) {
     if (weeklyLimit !== undefined && weeklyLimit !== null) {
       try {
         const parsed = toBaseUnits(weeklyLimit, STELLAR_DECIMALS);
-        if (parsed < 0n) {
+        if (parsed < 0n || (parsed === 0n && hasNonZeroDigits(weeklyLimit))) {
           return reply.status(400).send({ error: "weeklyLimit must be a positive number or null" });
         }
         weeklyLimit = fromBaseUnits(parsed, STELLAR_DECIMALS, { trimTrailingZeros: true });

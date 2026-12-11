@@ -89,6 +89,14 @@ function tryCoerceSpend(value: SpendAmountInput, decimals: number): bigint | nul
   }
 }
 
+function hasLimitInput(value: SpendAmountInput | null | undefined): boolean {
+  return (
+    value !== null &&
+    value !== undefined &&
+    (typeof value !== "string" || value.trim() !== "")
+  );
+}
+
 /**
  * Check whether executing `amount` is allowed under the user's limits.
  *
@@ -119,9 +127,7 @@ export async function checkSpendingLimit(
     return { allowed: true, reserved: false };
   }
 
-  const dailyLimitBase = parseOptionalBaseUnits(dailyLimit, decimals);
-  const weeklyLimitBase = parseOptionalBaseUnits(weeklyLimit, decimals);
-  const hasLimits = dailyLimitBase !== null || weeklyLimitBase !== null;
+  const hasLimits = hasLimitInput(dailyLimit) || hasLimitInput(weeklyLimit);
 
   const redis = getRedis();
 
@@ -143,17 +149,38 @@ export async function checkSpendingLimit(
   const dk = todayKey(userId);
   const wk = weekKey(userId);
 
-  try {
-    const redisDelta = toSafeRedisDelta(amountBase);
+  let redisDelta: number | null = null;
+  let dailyIncremented = false;
+  let weeklyIncremented = false;
 
-    // Atomically increment cumulative counters (INCRBY) up front to avoid TOCTOU races
-    const [rawDaily, rawWeekly] = await Promise.all([
+  try {
+    const dailyLimitBase = parseOptionalBaseUnits(dailyLimit, decimals);
+    const weeklyLimitBase = parseOptionalBaseUnits(weeklyLimit, decimals);
+
+    redisDelta = toSafeRedisDelta(amountBase);
+
+    // Atomically increment cumulative counters (INCRBY) up front to avoid TOCTOU races.
+    // Track each key independently so any downstream failure rolls back only incremented keys.
+    const [dailySettlement, weeklySettlement] = await Promise.allSettled([
       redis.incrby(dk, redisDelta),
       redis.incrby(wk, redisDelta),
     ]);
 
-    const newDaily = parseRedisBigInt(rawDaily);
-    const newWeekly = parseRedisBigInt(rawWeekly);
+    if (dailySettlement.status === "fulfilled") {
+      dailyIncremented = true;
+    }
+    if (weeklySettlement.status === "fulfilled") {
+      weeklyIncremented = true;
+    }
+    if (dailySettlement.status === "rejected") {
+      throw dailySettlement.reason;
+    }
+    if (weeklySettlement.status === "rejected") {
+      throw weeklySettlement.reason;
+    }
+
+    const newDaily = parseRedisBigInt(dailySettlement.value);
+    const newWeekly = parseRedisBigInt(weeklySettlement.value);
 
     // Ensure TTL is set on tracking keys (25 hours for daily, 8 days for weekly)
     await Promise.all([
@@ -193,8 +220,36 @@ export async function checkSpendingLimit(
     return { allowed: true, reserved: true };
   } catch (err: any) {
     console.error("[LimitGuard] Redis error during spending limit check:", err?.message);
+
+    if ((dailyIncremented || weeklyIncremented) && redisDelta !== null) {
+      try {
+        const decr = (key: string, val: number) =>
+          typeof (redis as any).decrby === "function"
+            ? (redis as any).decrby(key, val)
+            : redis.incrby(key, -val);
+        const rollbacks: Promise<unknown>[] = [];
+        if (dailyIncremented) rollbacks.push(decr(dk, redisDelta));
+        if (weeklyIncremented) rollbacks.push(decr(wk, redisDelta));
+
+        const rollbackResults = await Promise.allSettled(rollbacks);
+        for (const res of rollbackResults) {
+          if (res.status === "rejected") {
+            console.error(
+              `[LimitGuard] Failed to rollback spend after error for user ${userId}:`,
+              res.reason?.message ?? res.reason
+            );
+          }
+        }
+      } catch (rollbackErr: any) {
+        console.error(
+          `[LimitGuard] Failed to rollback spend after error for user ${userId}:`,
+          rollbackErr?.message
+        );
+      }
+    }
+
     if (hasLimits) {
-      // Fail-closed on Redis operation error when user has spending limits configured
+      // Fail-closed on verification/Redis error when user has spending limits configured
       return {
         allowed: false,
         reason: `Spending limit verification error: ${err?.message ?? "Service error"} (failing closed for security)`,

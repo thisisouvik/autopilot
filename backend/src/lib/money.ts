@@ -256,6 +256,16 @@ export function coerceToBaseUnits(
 }
 
 /**
+ * Return `true` when a decimal input contains at least one non-zero digit (`[1-9]`).
+ * Distinguishes exact zero (`0`, `"0"`, `"0.0"`, `"-0"`) from positive/negative
+ * sub-unit values (e.g. `"0.00000001"`, `1e-8`) that truncate to `0n` base units.
+ */
+export function hasNonZeroDigits(value: DecimalInput): boolean {
+  const { intPart, fracPart } = parseDecimalParts(value);
+  return /[1-9]/.test(intPart + fracPart);
+}
+
+/**
  * Validate a decimal string/number is strictly positive (> 0) and parseable
  * without floating-point arithmetic. For percentages, also enforces <= 100.
  */

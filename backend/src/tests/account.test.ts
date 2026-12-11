@@ -161,5 +161,102 @@ describe("AutoPilot Account Route API Tests", () => {
 
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(response.payload)).toEqual({ success: true });
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    const sqlArgs = mockSql.mock.calls[0];
+    expect(sqlArgs[2]).toBe("25");
+    expect(sqlArgs[4]).toBe("100");
+  });
+
+  it("rejects positive sub-stroop dailyLimit and weeklyLimit values with HTTP 400", async () => {
+    const token = server.jwt.sign({ id: USER_ID, publicKey: PUBLIC_KEY });
+
+    for (const payload of [
+      { dailyLimit: "0.00000001" },
+      { dailyLimit: 1e-8 },
+      { weeklyLimit: "0.00000001" },
+      { weeklyLimit: 1e-8 },
+    ]) {
+      const response = await server.inject({
+        method: "PATCH",
+        url: "/api/account",
+        cookies: { session: token },
+        payload,
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.payload).error).toMatch(/must be a positive number or null/);
+    }
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it("rejects negative and malformed limits with HTTP 400", async () => {
+    const token = server.jwt.sign({ id: USER_ID, publicKey: PUBLIC_KEY });
+
+    for (const payload of [
+      { dailyLimit: -5 },
+      { dailyLimit: "abc" },
+      { dailyLimit: "" },
+      { weeklyLimit: -1 },
+      { weeklyLimit: "not-a-number" },
+      { weeklyLimit: "   " },
+    ]) {
+      const response = await server.inject({
+        method: "PATCH",
+        url: "/api/account",
+        cookies: { session: token },
+        payload,
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.payload).error).toMatch(/must be a positive number or null/);
+    }
+    expect(mockSql).not.toHaveBeenCalled();
+  });
+
+  it("accepts valid stroop values, exact zero normalized to '0', and null to clear limits", async () => {
+    const token = server.jwt.sign({ id: USER_ID, publicKey: PUBLIC_KEY });
+
+    // 1. Valid 1-stroop dailyLimit and numeric weeklyLimit
+    mockSql.mockResolvedValueOnce([]);
+    const stroopRes = await server.inject({
+      method: "PATCH",
+      url: "/api/account",
+      cookies: { session: token },
+      payload: { dailyLimit: "0.0000001", weeklyLimit: 25 },
+    });
+    expect(stroopRes.statusCode).toBe(200);
+    expect(JSON.parse(stroopRes.payload)).toEqual({ success: true });
+    expect(mockSql.mock.calls[0][2]).toBe("0.0000001");
+    expect(mockSql.mock.calls[0][4]).toBe("25");
+
+    // 2. Exact zero variants normalize to "0"
+    for (const zeroVal of [0, "0", "0.0", "-0"]) {
+      mockSql.mockResolvedValueOnce([]);
+      const zeroRes = await server.inject({
+        method: "PATCH",
+        url: "/api/account",
+        cookies: { session: token },
+        payload: { dailyLimit: zeroVal, weeklyLimit: zeroVal },
+      });
+      expect(zeroRes.statusCode).toBe(200);
+      expect(JSON.parse(zeroRes.payload)).toEqual({ success: true });
+      const lastCall = mockSql.mock.calls[mockSql.mock.calls.length - 1];
+      expect(lastCall[2]).toBe("0");
+      expect(lastCall[4]).toBe("0");
+    }
+
+    // 3. null clears limits
+    mockSql.mockResolvedValueOnce([]);
+    const clearRes = await server.inject({
+      method: "PATCH",
+      url: "/api/account",
+      cookies: { session: token },
+      payload: { dailyLimit: null, weeklyLimit: null },
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(JSON.parse(clearRes.payload)).toEqual({ success: true });
+    const clearCall = mockSql.mock.calls[mockSql.mock.calls.length - 1];
+    expect(clearCall[2]).toBeNull();
+    expect(clearCall[4]).toBeNull();
   });
 });

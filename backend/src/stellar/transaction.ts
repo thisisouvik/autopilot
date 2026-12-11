@@ -15,6 +15,7 @@
  * All functions accept a Keypair for signing and return the tx hash.
  */
 
+import { STELLAR_DECIMALS, toBaseUnits } from "../lib/money";
 import {
   TransactionBuilder,
   Operation,
@@ -343,7 +344,7 @@ export async function invokeEngineExecute(
 ): Promise<string> {
   const selectedAsset = asset === "USDC" ? USDC_ASSET : XLM_ASSET;
   const tokenContractAddress = selectedAsset.contractId(NETWORK_PASSPHRASE);
-  const stroops = BigInt(Math.round(parseFloat(amount) * 10_000_000));
+  const stroops = toBaseUnits(amount, STELLAR_DECIMALS);
 
   const contract = new Contract(contractId);
   let account: any;

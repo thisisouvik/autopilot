@@ -4,6 +4,7 @@ import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { buildPage, parsePagination, readConfiguredLimit } from "../lib/pagination";
+import { validatePositiveAmount } from "../lib/money";
 
 const DEFAULT_MAX_RULES_PER_USER = 20;
 
@@ -51,6 +52,12 @@ export default async function rulesRoutes(server: FastifyInstance) {
       });
     }
 
+    const isPercentage = Boolean(body.isPercentage ?? false);
+    const amountValidation = validatePositiveAmount(body.amount, { isPercentage });
+    if (!amountValidation.ok) {
+      return reply.status(400).send({ error: amountValidation.error });
+    }
+
     // The asset a rule acts on is carried in its trigger text, which is what
     // the payment matcher reads. Normalise so a declared `asset` and the
     // trigger can never disagree — see lib/ruleAsset.ts.
@@ -65,8 +72,8 @@ export default async function rulesRoutes(server: FastifyInstance) {
         ${request.user!.id}::uuid,
         ${trigger},
         ${body.action},
-        ${body.amount},
-        ${body.isPercentage ?? false},
+        ${amountValidation.normalized},
+        ${isPercentage},
         ${body.limits ? JSON.stringify(body.limits) : null}::jsonb,
         ${body.status ?? "active"},
         ${body.memo ?? null},

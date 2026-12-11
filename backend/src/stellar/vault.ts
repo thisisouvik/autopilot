@@ -20,6 +20,7 @@
  *   xlmBalance, usdcBalance, createdAt, updatedAt
  */
 
+import { STELLAR_DECIMALS, toBaseUnits } from "../lib/money";
 import {
   Asset,
   Account,
@@ -328,7 +329,7 @@ export async function prepareWithdrawTransaction(
 ): Promise<{ unsignedTxXdr: string; networkPassphrase: string; contractId: string }> {
   const selectedAsset = asset.toLowerCase() === "usdc" ? USDC_ASSET : XLM_ASSET;
   const tokenContractAddress = selectedAsset.contractId(NETWORK_PASSPHRASE);
-  const stroops = BigInt(Math.round(parseFloat(amount) * 10_000_000));
+  const stroops = toBaseUnits(amount, STELLAR_DECIMALS);
 
   const contract = new Contract(vaultContractId);
 

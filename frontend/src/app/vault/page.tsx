@@ -45,6 +45,17 @@ interface VaultBalance {
   explorerUrl: string;
 }
 
+interface PrepareWithdrawResponse {
+  unsignedTxXdr?: string;
+  networkPassphrase?: string;
+  error?: string;
+}
+
+interface VaultActionResponse {
+  error?: string;
+  fundTxHash?: string;
+}
+
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
 const VAULT_META = {
@@ -90,24 +101,27 @@ function WithdrawModal({
   const [amount, setAmount] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [destKey, setDestKey] = useState(userPublicKey || "");
+  const [fetchedDestKey, setFetchedDestKey] = useState("");
   const [copied, setCopied] = useState(false);
 
+  const destKey = userPublicKey || fetchedDestKey;
+
   useEffect(() => {
-    if (!userPublicKey) {
-      let isMounted = true;
-      fetch("/api/auth/me", { credentials: "include" })
-        .then((r) => r.json())
-        .then((d) => {
-          if (isMounted && d.user?.publicKey) setDestKey(d.user.publicKey);
-        })
-        .catch(() => {});
-      return () => {
-        isMounted = false;
-      };
-    } else {
-      setDestKey((prev) => (prev === userPublicKey ? prev : userPublicKey));
-    }
+    if (userPublicKey) return;
+
+    let isMounted = true;
+    fetch("/api/auth/me", { credentials: "include" })
+      .then((r) => r.json() as Promise<{ user?: { publicKey?: string } }>)
+      .then((d) => {
+        if (isMounted && d.user?.publicKey) {
+          setFetchedDestKey(d.user.publicKey);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+    };
   }, [userPublicKey]);
 
   const copyDestKey = async () => {
@@ -171,8 +185,10 @@ function WithdrawModal({
         credentials: "include",
         body: JSON.stringify({ asset, amount }),
       });
-      const prepData = await prepRes.json();
-      if (!prepRes.ok) throw new Error(prepData.error || "Failed to prepare withdrawal transaction");
+      const prepData = (await prepRes.json()) as PrepareWithdrawResponse;
+      if (!prepRes.ok || !prepData.unsignedTxXdr) {
+        throw new Error(prepData.error || "Failed to prepare withdrawal transaction");
+      }
 
       // 3. Prompt user for cryptographic authorization in Varial
       const signRes = await signTransaction(prepData.unsignedTxXdr, {
@@ -192,13 +208,13 @@ function WithdrawModal({
         credentials: "include",
         body: JSON.stringify({ signedTxXdr, asset, amount }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as VaultActionResponse;
       if (!res.ok) throw new Error(data.error || "Withdrawal failed");
 
       onSuccess();
       onClose();
-    } catch (e: any) {
-      setError(e.message || "Failed to process withdrawal");
+    } catch (e: unknown) {
+      setError(e instanceof Error && e.message ? e.message : "Failed to process withdrawal");
     } finally {
       setLoading(false);
     }
@@ -429,23 +445,39 @@ function VaultCard({
   const meta = VAULT_META[vault.type];
   const Icon = meta.icon;
   const [balance, setBalance] = useState<VaultBalance | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
   const [showWithdraw, setShowWithdraw] = useState(false);
 
-  const fetchBalance = useCallback(async () => {
-    setRefreshing(true);
+  const loadBalance = useCallback(async (): Promise<VaultBalance | null> => {
     try {
       const res = await fetch(`/api/vault/${vault.type}/balance`, {
         credentials: "include",
       });
-      if (res.ok) setBalance(await res.json());
+      if (res.ok) {
+        return (await res.json()) as VaultBalance;
+      }
     } catch {}
-    setRefreshing(false);
+    return null;
   }, [vault.type]);
 
+  const fetchBalance = useCallback(async () => {
+    setRefreshing(true);
+    const data = await loadBalance();
+    if (data) setBalance(data);
+    setRefreshing(false);
+  }, [loadBalance]);
+
   useEffect(() => {
-    fetchBalance();
-  }, [fetchBalance]);
+    let active = true;
+    void loadBalance().then((data) => {
+      if (!active) return;
+      if (data) setBalance(data);
+      setRefreshing(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadBalance]);
 
   return (
     <>
@@ -597,12 +629,12 @@ function CreateVaultCard({
         method: "POST",
         credentials: "include",
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      const data = (await res.json()) as VaultActionResponse;
+      if (!res.ok) throw new Error(data.error || "Failed to create vault");
       setSuccess(`${meta.label} created! Tx: ${data.fundTxHash?.slice(0, 16)}…`);
       setTimeout(onCreate, 1500);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error && e.message ? e.message : "Failed to create vault");
     } finally {
       setLoading(false);
     }

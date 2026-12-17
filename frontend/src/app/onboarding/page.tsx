@@ -1,5 +1,3 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-nocheck
 "use client";
 
 import { useState, useEffect } from "react";
@@ -9,6 +7,17 @@ import { isConnected, requestAccess, signMessage } from "@stellar/varial-sdk";
 import { Loader2, Wallet, AlertCircle } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { NETWORK_LABEL } from "@/lib/network";
+
+interface AuthChallengeResponse {
+  challengeId?: string;
+  message?: string;
+  error?: string;
+}
+
+interface AuthLoginResponse {
+  success?: boolean;
+  error?: string;
+}
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -31,7 +40,7 @@ export default function OnboardingPage() {
     try {
       // 1. Check if Varial wallet is installed
       const connectedRes = await isConnected();
-      if (!connectedRes.isConnected) {
+      if (!connectedRes?.isConnected) {
         throw new Error("Varial Wallet is not installed. Please install the Varial extension first.");
       }
 
@@ -51,8 +60,8 @@ export default function OnboardingPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ publicKey }),
       });
-      const challenge = await challengeResponse.json();
-      if (!challengeResponse.ok) {
+      const challenge = (await challengeResponse.json()) as AuthChallengeResponse;
+      if (!challengeResponse.ok || !challenge.message || !challenge.challengeId) {
         throw new Error(challenge.error || "Could not start wallet authentication.");
       }
 
@@ -76,7 +85,7 @@ export default function OnboardingPage() {
         }),
       });
 
-      const data = await response.json();
+      const data = (await response.json()) as AuthLoginResponse;
 
       if (!response.ok) {
         throw new Error(data.error || "Authentication failed.");
@@ -84,9 +93,13 @@ export default function OnboardingPage() {
 
       // 6. On success, redirect to dashboard
       router.push("/");
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || "An unexpected error occurred. Please try again.");
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : "An unexpected error occurred. Please try again.",
+      );
     } finally {
       setIsLoading(false);
     }

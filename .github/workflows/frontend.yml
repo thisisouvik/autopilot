@@ -39,6 +39,12 @@ jobs:
     - name: Generate Prisma Client
       run: npx prisma generate
 
+    - name: Lint (zero warnings allowed)
+      run: npm run lint -- --max-warnings=0
+
+    - name: Type check
+      run: npx tsc --noEmit
+
     - name: Build Next.js app
       run: npm run build
       env:

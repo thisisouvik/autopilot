@@ -9,7 +9,7 @@ import {
 import Link from "next/link";
 import { calcGoalEta, fmtXlm, type EtaResult, type TxRow } from "@/lib/insights";
 
-interface Goal {
+export interface Goal {
   id: string;
   name: string;
   /** Currency the target and progress are denominated in. */
@@ -21,7 +21,7 @@ interface Goal {
   createdAt: string;
 }
 
-interface Rule {
+export interface GoalRule {
   id: string;
   trigger?: string | null;
   memo?: string | null;
@@ -33,7 +33,7 @@ interface Rule {
 }
 
 // ── AI ETA calc ───────────────────────────────────────────────────────────────
-function calcETA(goal: Goal, rules: Rule[], txs: TxRow[] = []): EtaResult {
+function calcETA(goal: Goal, rules: GoalRule[], txs: TxRow[] = []): EtaResult {
   const remaining = (goal.targetAmount ?? 0) - (goal.currentAmount ?? 0);
   const linked = rules.find(r => r.id === goal.linkedRuleId) ?? null;
 
@@ -75,7 +75,7 @@ function GoalCard({
   onLinkRule,
 }: {
   goal: Goal;
-  rules: Rule[];
+  rules: GoalRule[];
   transactions: TxRow[];
   onDelete: (id: string) => void;
   onLinkRule: (goalId: string, ruleId: string | null) => void;
@@ -270,12 +270,12 @@ function NewGoalSheet({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: name.trim(), targetAmount: parseFloat(target), emoji, asset }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      const data = (await res.json()) as { goal?: Goal; error?: string };
+      if (!res.ok || !data.goal) throw new Error(data.error || "Failed to create goal.");
       onCreate(data.goal);
       onClose();
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to create goal.");
     } finally {
       setLoading(false);
     }
@@ -382,7 +382,7 @@ export default function GoalsClient({
   transactions = [],
 }: {
   initialGoals: Goal[];
-  rules: Rule[];
+  rules: GoalRule[];
   transactions?: TxRow[];
 }) {
   // Filter out any undefined/null items that may slip through from the DB

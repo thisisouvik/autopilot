@@ -4,6 +4,8 @@ import { verifyAuth } from "../middleware/auth";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { getDb } from "../lib/db";
 import { buildAiContext, computeActivityStats, buildRuleContext } from "../lib/insights";
+import { parseBody } from "../schemas/common";
+import { chatRequestBodySchema, parseChatAiOutput } from "../schemas/chat";
 import Groq from "groq-sdk";
 
 /**
@@ -50,11 +52,9 @@ export default async function chatRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
 
   server.post("/", async (request: any, reply: any) => {
-    const { message } = request.body as { message: string };
-
-    if (typeof message !== "string" || message.trim().length === 0) {
-      return reply.status(400).send({ error: "A message is required." });
-    }
+    const parsedRequest = parseBody(chatRequestBodySchema, request.body, reply);
+    if (!parsedRequest.ok) return;
+    const { message } = parsedRequest.data;
 
     if (!process.env.GROQ_API_KEY) {
       return reply.status(500).send({ error: "GROQ_API_KEY is not configured on the server." });
@@ -63,9 +63,8 @@ export default async function chatRoutes(server: FastifyInstance) {
     const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
     const { activity, rules } = await loadUserContext(request.user!.id);
 
-    const systemPrompt = `You are a financial automation assistant for a Stellar wallet.
-The user will describe a rule they want to create. Extract the intent and return
-a JSON object representing the rule.
+    const systemPrompt = `You are AutoPilot, a financial automation assistant for a Stellar wallet.
+The user will describe a rule they want to create or ask for financial coaching advice.
 
 The user's real automation activity (aggregated from their transaction history):
 ${activity}
@@ -80,12 +79,24 @@ Decide which of two things the user is asking for.
   "kind": "rule",
   "trigger": "short phrase for when the rule runs (e.g. 'on every payment received')",
   "action": "save | invest | buffer",
-  "amount": number (the value to move),
+  "amount": number (the value to move, > 0),
   "isPercentage": boolean (true if amount is a %),
   "asset": "XLM | USDC",
   "description": "A short summary of what this rule does",
   "memo": "A short memo for the stellar transaction (max 28 chars)"
 }
+
+2. They are asking for ADVICE, an explanation, or a question about their finances. Return:
+{
+  "kind": "advice",
+  "message": "2-4 sentences of specific advice"
+}
+
+Rules for advice:
+- Cite the user's actual figures above when they are relevant. Prefer "you automated 128.4 XLM this week" over "you have been saving".
+- If the figures show no history, say so plainly and explain what would make their rules fire.
+- Never invent numbers that do not appear above.
+- Be concrete and brief. No markdown, no bullet lists, no preamble.
 
 Asset rules — these matter, the engine routes real funds on them:
 - Two assets are supported: XLM (the native asset) and USDC (the stable asset).
@@ -104,7 +115,9 @@ Examples:
 "save 10% of every payment"        → trigger "on every payment received",      asset "XLM"
 "save 20 USDC from my salary"      → trigger "on every USDC payment received", asset "USDC"
 "invest 5% of incoming XLM"        → trigger "on every XLM payment received",  asset "XLM"
-"put 50 dollars aside each month"  → trigger "monthly",                        asset "USDC"`;
+"put 50 dollars aside each month"  → trigger "monthly",                        asset "USDC"
+
+Return ONLY valid JSON, no markdown formatting.`;
 
     try {
       const completion = await groq.chat.completions.create({
@@ -120,23 +133,46 @@ Examples:
       });
 
       const responseText = completion.choices[0]?.message?.content;
-      if (!responseText) throw new Error("No response from AI");
+      const aiResult = parseChatAiOutput(responseText);
 
-      const parsed = JSON.parse(responseText);
+      if (!aiResult.ok) {
+        request.log.warn(
+          { reason: aiResult.reason, issues: aiResult.validation?.issues },
+          "Malformed AI response in /api/chat",
+        );
+        const statusCode = aiResult.reason === "invalid_schema" ? 422 : 502;
+        return reply.status(statusCode).send({
+          error: aiResult.userPrompt,
+          ...(aiResult.validation
+            ? {
+                details: aiResult.validation.details,
+                issues: aiResult.validation.issues,
+              }
+            : {}),
+        });
+      }
+
+      if (aiResult.data.kind === "advice") {
+        return reply.send({ message: aiResult.data.message });
+      }
+
+      const { kind: _kind, ...ruleIntent } = aiResult.data;
 
       // The model can emit an asset that contradicts its own trigger text.
       // Reconcile them here so the matcher and the executor agree.
-      const { asset, trigger, corrected } = normalizeRuleAsset(parsed);
+      const { asset, trigger, corrected } = normalizeRuleAsset(ruleIntent);
       if (corrected) {
         console.warn(
-          `[Chat] Reconciled rule asset → ${asset} (trigger: "${trigger}", model said "${parsed.asset}")`,
+          `[Chat] Reconciled rule asset → ${asset} (trigger: "${trigger}", model said "${ruleIntent.asset}")`,
         );
       }
 
-      return reply.send({ rule: { ...parsed, asset, trigger } });
+      return reply.send({ rule: { ...ruleIntent, asset, trigger } });
     } catch (err: any) {
       console.error("AI Error:", err);
-      return reply.status(500).send({ error: "Failed to parse rule intent via AI." });
+      return reply.status(502).send({
+        error: "Unable to reach the AI assistant right now. Please try again in a moment.",
+      });
     }
   });
 }

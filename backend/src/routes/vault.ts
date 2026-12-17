@@ -10,7 +10,7 @@
  * DELETE /api/vault/:type     → close vault (merge XLM back to wallet)
  */
 
-import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { FastifyInstance, FastifyRequest } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import {
@@ -23,6 +23,12 @@ import {
 } from "../stellar/vault";
 import { explorerUrl, NETWORK_LABEL } from "../config/network";
 import { buildPage, parsePagination } from "../lib/pagination";
+import { parseBody, parseParams } from "../schemas/common";
+import {
+  vaultPrepareWithdrawBodySchema,
+  vaultTypeParamsSchema,
+  vaultWithdrawBodySchema,
+} from "../schemas/vault";
 
 export interface AuthUser {
   id: string;
@@ -42,8 +48,6 @@ export type AuthRequest<
     Body?: any;
   } = {}
 > = FastifyRequest<RouteGeneric> & { user: AuthUser };
-
-const VALID_TYPES: VaultType[] = ["savings", "investment"];
 
 export default async function vaultRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
@@ -79,13 +83,9 @@ export default async function vaultRoutes(server: FastifyInstance) {
   // ── Create a vault ────────────────────────────────────────────────────
 
   server.post<{ Params: { type: string } }>("/:type", async (request, reply) => {
-    const { type } = request.params as { type: string };
-
-    if (!VALID_TYPES.includes(type as VaultType)) {
-      return reply.status(400).send({
-        error: `Invalid vault type. Must be one of: ${VALID_TYPES.join(", ")}`,
-      });
-    }
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
 
     const sql = getDb();
 
@@ -149,7 +149,9 @@ export default async function vaultRoutes(server: FastifyInstance) {
   // ── Get live balance ──────────────────────────────────────────────────
 
   server.get<{ Params: { type: string } }>("/:type/balance", async (request, reply) => {
-    const { type } = request.params as { type: string };
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
     const sql = getDb();
 
     const vaults = await sql`
@@ -193,17 +195,15 @@ export default async function vaultRoutes(server: FastifyInstance) {
 
   server.post<{
     Params: { type: string };
-    Body: { asset?: "xlm" | "usdc"; amount: string };
+    Body: { asset?: "xlm" | "usdc"; amount: string | number };
   }>("/:type/withdraw/prepare", async (request, reply) => {
-    const { type } = request.params as { type: string };
-    const { asset = "xlm", amount } = (request.body ?? {}) as {
-      asset?: "xlm" | "usdc";
-      amount: string;
-    };
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const parsedBody = parseBody(vaultPrepareWithdrawBodySchema, request.body, reply);
+    if (!parsedBody.ok) return;
 
-    if (!amount || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0) {
-      return reply.status(400).send({ error: "amount is required and must be a positive number" });
-    }
+    const { type } = parsedParams.data;
+    const { asset, amount } = parsedBody.data;
 
     const sql = getDb();
     const vaults = await sql`
@@ -221,14 +221,14 @@ export default async function vaultRoutes(server: FastifyInstance) {
         vaults[0].publicKey as string,
         request.user.publicKey,
         asset,
-        parseFloat(amount).toFixed(7)
+        amount.toFixed(7)
       );
 
       return reply.send({
         success: true,
         type,
         asset,
-        amount,
+        amount: amount.toString(),
         unsignedTxXdr: prepared.unsignedTxXdr,
         networkPassphrase: prepared.networkPassphrase,
         contractId: prepared.contractId,
@@ -242,12 +242,22 @@ export default async function vaultRoutes(server: FastifyInstance) {
 
   server.post<{
     Params: { type: string };
-    Body?: { signedTxXdr?: string };
+    Body?: { signedTxXdr?: string; asset?: string; amount?: string | number };
   }>("/:type/withdraw", async (request, reply) => {
-    const { type } = request.params as { type: string };
-    const { signedTxXdr } = (request.body ?? {}) as {
-      signedTxXdr?: string;
-    };
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+
+    const rawBody = request.body as Record<string, unknown> | undefined;
+    const parsedBody = parseBody(
+      vaultWithdrawBodySchema,
+      request.body,
+      reply,
+      () => (rawBody?.signedTxXdr === undefined ? { requiresSignature: true } : undefined),
+    );
+    if (!parsedBody.ok) return;
+
+    const { type } = parsedParams.data;
+    const { signedTxXdr } = parsedBody.data;
 
     const sql = getDb();
     const vaults = await sql`
@@ -261,38 +271,24 @@ export default async function vaultRoutes(server: FastifyInstance) {
     }
 
     // Web3 cryptographic authorization: submit the user's wallet-signed transaction
-    if (signedTxXdr) {
-      try {
-        const txHash = await submitSignedWithdrawTransaction(signedTxXdr);
-        return reply.send({
-          success: true,
-          txHash,
-          explorerUrl: explorerUrl("tx", txHash),
-        });
-      } catch (err: any) {
-        return reply.status(500).send({ error: `Transaction submission failed: ${err?.message}` });
-      }
+    try {
+      const txHash = await submitSignedWithdrawTransaction(signedTxXdr);
+      return reply.send({
+        success: true,
+        txHash,
+        explorerUrl: explorerUrl("tx", txHash),
+      });
+    } catch (err: any) {
+      return reply.status(500).send({ error: `Transaction submission failed: ${err?.message}` });
     }
-
-    // Unsigned withdrawals are strictly rejected to prevent session hijacking and Web2 bypass
-    return reply.status(400).send({
-      error:
-        "Cryptographic authorization required: Vault withdrawals must be signed using your connected Web3 wallet (Varial). " +
-        "Call /api/vault/:type/withdraw/prepare to prepare the unsigned transaction, sign with Varial, and submit signedTxXdr.",
-      requiresSignature: true,
-    });
   });
 
   // ── Close vault ───────────────────────────────────────────────────────
 
   server.delete<{ Params: { type: string } }>("/:type", async (request, reply) => {
-    const { type } = request.params as { type: string };
-
-    if (!VALID_TYPES.includes(type as VaultType)) {
-      return reply.status(400).send({
-        error: `Invalid vault type. Must be one of: ${VALID_TYPES.join(", ")}`,
-      });
-    }
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
 
     const sql = getDb();
 

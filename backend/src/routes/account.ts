@@ -3,6 +3,9 @@ import { FastifyInstance } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("routes:account");
 
 export default async function accountRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
@@ -43,7 +46,10 @@ export default async function accountRoutes(server: FastifyInstance) {
     try {
       const updatePromise = sql`UPDATE "User" SET "lastSeen" = NOW() WHERE id = ${request.user!.id}::uuid`;
       if (updatePromise && typeof updatePromise.catch === "function") {
-        updatePromise.catch(console.error);
+        updatePromise.catch((err: unknown) => {
+          const reqLog = request.log?.child ? request.log.child({ module: "routes:account", userId: request.user!.id }) : log;
+          reqLog.error({ err: err instanceof Error ? err.message : String(err) }, "Failed to update lastSeen");
+        });
       }
     } catch {}
 

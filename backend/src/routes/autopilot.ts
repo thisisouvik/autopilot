@@ -6,6 +6,9 @@ import { fetchRecentPayments } from "../lib/engine";
 import { processPaymentDirect } from "../engine/processor";
 import { getHorizon } from "../stellar/horizon";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("routes:autopilot");
 
 export default async function autopilotRoutes(server: FastifyInstance) {
   
@@ -131,7 +134,10 @@ export default async function autopilotRoutes(server: FastifyInstance) {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error("[Engine] Monitor error:", message);
+      const reqLog = request.log?.child
+        ? request.log.child({ module: "routes:autopilot", targetUserId })
+        : log.child({ targetUserId });
+      reqLog.error({ err: message }, "Engine monitor execution failed");
       return reply.status(500).send({ ok: false, error: message });
     }
   });

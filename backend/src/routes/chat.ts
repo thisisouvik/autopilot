@@ -4,7 +4,10 @@ import { verifyAuth } from "../middleware/auth";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { getDb } from "../lib/db";
 import { buildAiContext, computeActivityStats, buildRuleContext } from "../lib/insights";
+import { createChildLogger } from "../lib/logger";
 import Groq from "groq-sdk";
+
+const log = createChildLogger("routes:chat");
 
 /**
  * Load the aggregates the model needs to give personalised advice.
@@ -38,7 +41,10 @@ async function loadUserContext(userId: string): Promise<{ activity: string; rule
       rules: buildRuleContext(ruleRows as any[]),
     };
   } catch (err) {
-    console.error("Failed to load user context for chat:", err);
+    log.error(
+      { userId, err: err instanceof Error ? err.message : String(err) },
+      "Failed to load user context for chat",
+    );
     return {
       activity: "Transaction history is unavailable for this request.",
       rules: "Rule configuration is unavailable for this request.",
@@ -127,15 +133,22 @@ Examples:
       // The model can emit an asset that contradicts its own trigger text.
       // Reconcile them here so the matcher and the executor agree.
       const { asset, trigger, corrected } = normalizeRuleAsset(parsed);
+      const reqLog = request.log?.child
+        ? request.log.child({ module: "routes:chat", userId: request.user!.id })
+        : log.child({ userId: request.user!.id });
       if (corrected) {
-        console.warn(
-          `[Chat] Reconciled rule asset → ${asset} (trigger: "${trigger}", model said "${parsed.asset}")`,
+        reqLog.warn(
+          { asset, trigger, modelAsset: parsed.asset },
+          "Reconciled rule asset with trigger text",
         );
       }
 
       return reply.send({ rule: { ...parsed, asset, trigger } });
     } catch (err: any) {
-      console.error("AI Error:", err);
+      const reqLog = request.log?.child
+        ? request.log.child({ module: "routes:chat", userId: request.user!.id })
+        : log.child({ userId: request.user!.id });
+      reqLog.error({ err: err?.message ?? String(err) }, "AI rule parsing failed");
       return reply.status(500).send({ error: "Failed to parse rule intent via AI." });
     }
   });

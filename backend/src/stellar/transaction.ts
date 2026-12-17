@@ -41,6 +41,9 @@ import {
   SOROBAN_RPC_URL,
   VAULT_CONTRACT_ID,
 } from "../config/network";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("stellar:transaction");
 
 const TX_TIMEOUT_SECONDS = 30;
 
@@ -385,7 +388,7 @@ export async function invokeEngineExecute(
     if (msg.includes("Contract is paused") || msg.includes("Amount exceeds spend limit")) {
       throw rpcErr;
     }
-    console.warn("[Transaction] Soroban RPC prepare fallback for engine_execute:", rpcErr?.message);
+    log.warn({ contractId, recipient, err: rpcErr?.message }, "Soroban RPC prepare fallback for engine_execute");
     tx.sign(signer);
     return submitTransaction(tx).catch(() => {
       return createHash("sha256")

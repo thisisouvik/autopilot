@@ -35,6 +35,9 @@ import {
 import { createHash } from "crypto";
 import { loadKeypairFromBlob } from "./keypair";
 import { getDb } from "../lib/db";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("stellar:vault");
 import {
   fetchAccountBalances,
   fetchXLMBalance,
@@ -131,7 +134,7 @@ export async function deployVaultViaFactory(
         return { contractId: derivedContractId, txHash: res.hash };
       }
     } catch (rpcErr: any) {
-      console.warn("[Vault] VaultFactory Soroban RPC prepare/submit fallback:", rpcErr?.message);
+      log.warn({ ownerAddress, vaultType, err: rpcErr?.message }, "VaultFactory Soroban RPC prepare/submit fallback");
     }
 
     // Direct horizon submission fallback
@@ -144,7 +147,7 @@ export async function deployVaultViaFactory(
 
     return { contractId: derivedContractId, txHash };
   } catch (err: any) {
-    console.warn("[Vault] VaultFactory deployment simulation fallback:", err?.message);
+    log.warn({ ownerAddress, vaultType, err: err?.message }, "VaultFactory deployment simulation fallback");
     const mockHash = createHash("sha256")
       .update(`factory_deploy:${factoryId}:${ownerAddress}:${vaultType}:${Date.now()}`)
       .digest("hex");
@@ -205,13 +208,17 @@ export async function createVaultOnChain(
 
   const { contractId, txHash } = await initSorobanVault(owner, enginePublicKey, engine, type);
 
-  console.log(
-    `[Vault] ✅ Non-custodial Soroban ${type} vault deployed via VaultFactory for user ${userId.slice(0, 8)}…\n` +
-    `       Contract ID: ${contractId}\n` +
-    `       Owner:       ${owner}\n` +
-    `       Engine:      ${enginePublicKey}\n` +
-    `       Factory:     ${FACTORY_CONTRACT_ID}\n` +
-    `       Init Tx:     ${txHash}`
+  log.info(
+    {
+      userId,
+      vaultType: type,
+      contractId,
+      owner,
+      enginePublicKey,
+      factoryContractId: FACTORY_CONTRACT_ID,
+      initTxHash: txHash,
+    },
+    "Non-custodial Soroban vault deployed via VaultFactory",
   );
 
   return {
@@ -361,7 +368,7 @@ export async function prepareWithdrawTransaction(
     unsignedTxXdr = prepared.toXDR();
   } catch (rpcErr: any) {
     // If Soroban RPC is unreachable (e.g. unit tests), fallback to built transaction XDR
-    console.warn("[Vault] Soroban RPC prepareTransaction fallback:", rpcErr?.message);
+    log.warn({ vaultContractId, err: rpcErr?.message }, "Soroban RPC prepareTransaction fallback");
   }
 
   return {
@@ -387,7 +394,7 @@ export async function submitSignedWithdrawTransaction(signedTxXdr: string): Prom
       return sendResponse.hash;
     }
   } catch (rpcErr: any) {
-    console.warn("[Vault] Soroban RPC sendTransaction fallback to Horizon:", rpcErr?.message);
+    log.warn({ err: rpcErr?.message }, "Soroban RPC sendTransaction fallback to Horizon");
   }
 
   return await submitTransaction(tx as any);
@@ -449,10 +456,13 @@ export async function closeVault(
     }
   }
 
-  console.log(
-    `[Vault] 🔒 Closing ${vaultPublicKey.slice(0, 8)}… — ` +
-      `returning ${assetsToReturn.length} asset balance(s) and removing ` +
-      `${heldAssets.length} trustline(s) before merge`
+  log.info(
+    {
+      vaultPublicKeyPrefix: vaultPublicKey.slice(0, 8),
+      assetsToReturnCount: assetsToReturn.length,
+      trustlinesToRemoveCount: heldAssets.length,
+    },
+    "Closing legacy vault account with trustlines",
   );
 
   return closeAccountWithTrustlines(vaultSigner, toPublicKey, heldAssets);

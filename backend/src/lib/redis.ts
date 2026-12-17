@@ -1,5 +1,8 @@
 // @ts-nocheck
 import { Redis } from "@upstash/redis";
+import { createChildLogger } from "./logger";
+
+const log = createChildLogger("redis");
 
 let _redis: Redis | null = null;
 
@@ -95,7 +98,7 @@ export async function cacheSet(key: string, value: unknown, ttlSecs = 30): Promi
     if (!redis) return;
     await redis.set(key, JSON.stringify(value), { ex: ttlSecs });
   } catch (err) {
-    console.warn(`[Redis] Failed to cacheSet for key ${key}:`, err);
+    log.warn({ key, err: err instanceof Error ? err.message : String(err) }, "Redis cacheSet failed");
   }
 }
 
@@ -117,7 +120,7 @@ export async function cacheDel(key: string): Promise<void> {
     if (!redis) return;
     await redis.del(key);
   } catch (err) {
-    console.warn(`[Redis] Failed to cacheDel for key ${key}:`, err);
+    log.warn({ key, err: err instanceof Error ? err.message : String(err) }, "Redis cacheDel failed");
   }
 }
 

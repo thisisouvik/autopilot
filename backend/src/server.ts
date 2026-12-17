@@ -17,11 +17,13 @@ import vaultRoutes from "./routes/vault";
 import healthRoutes from "./routes/health";
 import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
+import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
 
 validateEnv();
 
 const server = Fastify({
-  logger: true,
+  loggerInstance: logger,
+  ...FASTIFY_REQUEST_ID_OPTIONS,
   trustProxy: true,
 });
 
@@ -113,14 +115,14 @@ const start = async () => {
   try {
     const port = process.env.PORT ? parseInt(process.env.PORT) : 3001;
     await server.listen({ port, host: "0.0.0.0" });
-    console.log(`Server listening on http://localhost:${port}`);
+    server.log.info({ module: "server", port }, `Server listening on http://localhost:${port}`);
 
     // Start the automation engine AFTER the HTTP server is up
     const stopEngine = await startEngine();
 
     // Graceful shutdown on SIGTERM (Render, Railway, Docker)
     const shutdown = async (signal: string) => {
-      console.log(`\n[Server] ${signal} received — shutting down gracefully…`);
+      server.log.info({ module: "server", signal }, "Shutdown signal received — shutting down gracefully");
       await stopEngine();
       await server.close();
       process.exit(0);

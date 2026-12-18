@@ -21,6 +21,7 @@ import { getPaymentQueue, PaymentJobData } from "./queue";
 import { processPaymentDirect } from "./processor";
 import { getDb } from "../lib/db";
 import { createChildLogger } from "../lib/logger";
+import { recordRpcError } from "../lib/metrics";
 
 const log = createChildLogger("horizonStream");
 
@@ -131,6 +132,7 @@ async function openStream(userId: string, publicKey: string) {
           const msg = err?.message ?? String(err);
           // Ignore "Account not found" (unfunded testnet wallets)
           if (msg.includes("404") || msg.includes("Not Found")) return;
+          recordRpcError("horizon");
           streamLog.error({ err: msg }, "Horizon stream error");
 
           scheduleReconnect(userId, publicKey);
@@ -142,6 +144,7 @@ async function openStream(userId: string, publicKey: string) {
   } catch (err: any) {
     // 404 = account not funded yet — silently skip
     if (err?.response?.status === 404 || err?.message?.includes("404")) return;
+    recordRpcError("horizon");
     streamLog.error({ err: err?.message }, "Failed to open Horizon stream");
     scheduleReconnect(userId, publicKey);
   }

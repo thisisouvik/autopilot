@@ -1,5 +1,16 @@
 import { describe, it, expect, vi } from "vitest";
-import { parseContractEvent, pollSorobanEventsOnce } from "../engine/sorobanEvents";
+import { nativeToScVal, rpc, StrKey } from "@stellar/stellar-sdk";
+import { createHash } from "crypto";
+import {
+  chunkContractIds,
+  MAX_CONTRACTS_PER_FILTER,
+  parseContractEvent,
+  pollSorobanEventsOnce,
+  resolveAssetFromTokenAddress,
+} from "../engine/sorobanEvents";
+import { NETWORK_PASSPHRASE } from "../config/network";
+import { XLM_ASSET, USDC_ASSET } from "../stellar/horizon";
+import { getVaultBalance } from "../stellar/vault";
 import { saveSorobanLedger, getSorobanLedger } from "../lib/redis";
 
 describe("Soroban RPC Contract Event Ingest & Indexer (Issue #133)", () => {
@@ -141,6 +152,145 @@ describe("Soroban RPC Contract Event Ingest & Indexer (Issue #133)", () => {
         limit: 100,
       });
       expect(insertedTx.length).toBe(1);
+    });
+
+    it("batches >10 contract IDs into RPC-safe chunks of at most 5", async () => {
+      const ids = Array.from({ length: 12 }, (_, i) =>
+        StrKey.encodeContract(createHash("sha256").update(`vault-${i}`).digest())
+      );
+
+      const chunks = chunkContractIds([...ids, ids[0]], MAX_CONTRACTS_PER_FILTER);
+      expect(chunks.length).toBe(3);
+      expect(chunks.map((c) => c.length)).toEqual([5, 5, 2]);
+
+      const mockServer = {
+        getEvents: vi.fn(async (_req: any) => ({
+          events: [],
+          latestLedger: 700,
+        })),
+      };
+      const mockSql = vi.fn(async () => []);
+
+      const result = await pollSorobanEventsOnce(mockServer as any, mockSql, ids, 690);
+      expect(result.eventsProcessed).toBe(0);
+      expect(result.latestLedger).toBe(700);
+      expect(mockServer.getEvents).toHaveBeenCalledTimes(3);
+      for (const call of mockServer.getEvents.mock.calls) {
+        const filterIds = call[0].filters[0].contractIds;
+        expect(filterIds.length).toBeLessThanOrEqual(MAX_CONTRACTS_PER_FILTER);
+      }
+      expect(mockSql).not.toHaveBeenCalled();
+    });
+
+    it("resolves USDC and XLM SAC token addresses and records USDC asset code", async () => {
+      const contractId = "CACYX7GWKABSUFUF5MV5UVRH62F6A2D2SUSAHVC4FTIIKARTIBVUW6BP";
+      const xlmSacId = XLM_ASSET.contractId(NETWORK_PASSPHRASE);
+      const usdcSacId = USDC_ASSET.contractId(NETWORK_PASSPHRASE);
+
+      expect(resolveAssetFromTokenAddress(xlmSacId)).toBe("XLM");
+      expect(resolveAssetFromTokenAddress(usdcSacId)).toBe("USDC");
+      expect(resolveAssetFromTokenAddress(usdcSacId.toLowerCase())).toBe("USDC");
+      expect(resolveAssetFromTokenAddress(null)).toBe("XLM");
+
+      const mockServer = {
+        getEvents: vi.fn(async () => ({
+          events: [
+            {
+              contractId,
+              topic: ["execute"],
+              value: [
+                "GA2C5RFPE6GCKMY3US5PAB6UZLKIGSPIUKSLRB6ZN7BM3ICFSS6HXIPP",
+                150000000n, // 15.0000000 USDC
+                usdcSacId,
+                "AutoPilot:save:usdc",
+              ],
+              txHash: "tx-event-usdc-1",
+              ledger: 800,
+            },
+          ],
+          latestLedger: 805,
+        })),
+        simulateTransaction: vi.fn(async () => ({
+          id: "sim-ok",
+          latestLedger: 805,
+          result: { retval: nativeToScVal(250000000n, { type: "i128" }) },
+        })),
+      };
+
+      const insertedTx: any[] = [];
+      const updatedVaults: any[] = [];
+      const mockSql = vi.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
+        const query = strings.join("?");
+        if (query.includes('FROM "Vault"')) {
+          return [
+            {
+              id: "vault-uuid-usdc",
+              userId: "user-uuid-usdc",
+              type: "savings",
+              publicKey: contractId,
+            },
+          ];
+        }
+        if (query.includes('INSERT INTO "AutomatedTransaction"')) {
+          insertedTx.push(values);
+          return [];
+        }
+        if (query.includes('UPDATE "Vault"')) {
+          updatedVaults.push(values);
+          return [];
+        }
+        return [];
+      });
+
+      const isSimSuccessSpy = vi
+        .spyOn(rpc.Api, "isSimulationSuccess")
+        .mockReturnValue(true);
+
+      try {
+        const result = await pollSorobanEventsOnce(mockServer as any, mockSql, [contractId], 790);
+        expect(result.eventsProcessed).toBe(1);
+        expect(insertedTx.length).toBe(1);
+        expect(insertedTx[0]).toContain("USDC");
+        expect(insertedTx[0]).toContain("15.0000000");
+        expect(updatedVaults.length).toBe(1);
+        expect(updatedVaults[0]).toContain("25.0000000");
+        expect(mockServer.simulateTransaction).toHaveBeenCalledTimes(2);
+      } finally {
+        isSimSuccessSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("getVaultBalance (Soroban contract SAC balance)", () => {
+    it("queries SAC balance(Address) via simulated Soroban RPC for C... addresses", async () => {
+      const contractId = "CACYX7GWKABSUFUF5MV5UVRH62F6A2D2SUSAHVC4FTIIKARTIBVUW6BP";
+      const simulateTransaction = vi
+        .fn()
+        .mockResolvedValueOnce({
+          id: "sim-xlm",
+          latestLedger: 900,
+          result: { retval: nativeToScVal(125000000n, { type: "i128" }) }, // 12.5 XLM
+        })
+        .mockResolvedValueOnce({
+          id: "sim-usdc",
+          latestLedger: 900,
+          result: { retval: nativeToScVal(45000000n, { type: "i128" }) }, // 4.5 USDC
+        });
+
+      const isSimSuccessSpy = vi
+        .spyOn(rpc.Api, "isSimulationSuccess")
+        .mockReturnValue(true);
+
+      try {
+        const balance = await getVaultBalance(contractId, { simulateTransaction } as any);
+        expect(simulateTransaction).toHaveBeenCalledTimes(2);
+        expect(balance.xlm).toBeCloseTo(12.5, 7);
+        expect(balance.usdc).toBeCloseTo(4.5, 7);
+        expect(balance.isActive).toBe(true);
+        expect(balance.explorerUrl).toContain(`/contract/${contractId}`);
+      } finally {
+        isSimSuccessSpy.mockRestore();
+      }
     });
   });
 

@@ -59,6 +59,8 @@ build/
 # ── Testing / Coverage ───────────────────────────────────────
 coverage/
 .nyc_output/
+tests/load/seeded-users.json
+tests/load/summary.json
 
 # ── Misc ─────────────────────────────────────────────────────
 *.pem

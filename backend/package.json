@@ -5,8 +5,10 @@
   "main": "index.js",
   "scripts": {
     "dev": "tsx src/server.ts",
-    "build": "tsup src/server.ts --format esm --out-dir dist --no-splitting",
+    "worker": "tsx src/worker.ts",
+    "build": "tsup src/server.ts src/worker.ts --format esm --out-dir dist --no-splitting",
     "start": "node dist/server.js",
+    "start:worker": "node dist/worker.js",
     "test": "vitest run",
     "migrate": "tsx src/migrations/addVaultTable.ts",
     "migrate:goal": "tsx src/migrations/addGoalTable.ts",

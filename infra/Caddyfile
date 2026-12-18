@@ -1,0 +1,27 @@
+# AutoPilot Reverse Proxy — Caddy 2
+# Automatically provisions and renews HTTPS/TLS certificates for API_DOMAIN
+# (uses local/self-signed certs when API_DOMAIN is localhost).
+
+{$API_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# Forward all traffic to Fastify API replicas (Docker DNS load-balances across replicas)
+	reverse_proxy autopilot-api:3001 {
+		health_uri /health/live
+		health_interval 15s
+		health_timeout 5s
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	# Basic security headers at the edge
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}

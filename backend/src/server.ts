@@ -131,13 +131,31 @@ const start = async () => {
     await server.listen({ port, host: "0.0.0.0" });
     server.log.info({ module: "server", port }, `Server listening on http://localhost:${port}`);
 
-    // Start the automation engine AFTER the HTTP server is up
-    const stopEngine = await startEngine();
+    // Optional single-process dev mode: only run the automation engine inside the
+    // HTTP server when EMBEDDED_WORKER=true. In production, run src/worker.ts separately.
+    let stopEngine: (() => Promise<void>) | null = null;
+    if (process.env.EMBEDDED_WORKER === "true") {
+      server.log.info(
+        { module: "server" },
+        "EMBEDDED_WORKER=true — starting automation engine inside API process",
+      );
+      stopEngine = await startEngine();
+    } else {
+      server.log.info(
+        { module: "server" },
+        "Automation engine decoupled — run the worker process separately (npm run worker / npm run start:worker)",
+      );
+    }
 
-    // Graceful shutdown on SIGTERM (Render, Railway, Docker)
+    // Graceful shutdown on SIGTERM / SIGINT (Render, Railway, Docker)
+    let shuttingDown = false;
     const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       server.log.info({ module: "server", signal }, "Shutdown signal received — shutting down gracefully");
-      await stopEngine();
+      if (stopEngine) {
+        await stopEngine();
+      }
       await server.close();
       process.exit(0);
     };

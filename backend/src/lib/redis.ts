@@ -1,10 +1,56 @@
 // @ts-nocheck
 import { Redis } from "@upstash/redis";
+import IORedis from "ioredis";
 import { createChildLogger } from "./logger";
 
 const log = createChildLogger("redis");
 
 let _redis: Redis | null = null;
+let _ioredis: IORedis | null = null;
+
+/**
+ * Shared TCP ioredis client for Valkey/Redis-backed plugins (e.g. @fastify/rate-limit).
+ * Returns null when REDIS_URL is not configured so local/test runs fall back gracefully.
+ */
+export function getIoredisClient(): IORedis | null {
+  const url = process.env.REDIS_URL;
+  if (!url) {
+    return null;
+  }
+
+  if (!_ioredis) {
+    _ioredis = new IORedis(url, {
+      tls: url.startsWith("rediss://") ? {} : undefined,
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: false,
+      enableOfflineQueue: false,
+      connectTimeout: 5_000,
+    });
+
+    _ioredis.on("error", (err) => {
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Valkey/ioredis client error",
+      );
+    });
+  }
+
+  return _ioredis;
+}
+
+/**
+ * Cleanly close the shared TCP ioredis client during graceful shutdown.
+ */
+export async function closeIoredisClient(): Promise<void> {
+  if (!_ioredis) return;
+  const client = _ioredis;
+  _ioredis = null;
+  try {
+    await client.quit();
+  } catch {
+    client.disconnect();
+  }
+}
 
 export function getRedis(): Redis | null {
   if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {

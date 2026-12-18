@@ -32,6 +32,10 @@ interface StreamHandle {
 const activeStreams = new Map<string, StreamHandle>(); // publicKey → close fn
 const retryDelays = new Map<string, number>(); // publicKey → current delay ms
 
+export function getMonitoredWalletCount(): number {
+  return activeStreams.size;
+}
+
 function scheduleReconnect(userId: string, publicKey: string) {
   let delay = retryDelays.get(publicKey) ?? 1000;
 

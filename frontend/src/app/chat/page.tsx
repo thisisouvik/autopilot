@@ -2,6 +2,27 @@ import DashboardShell from "@/components/DashboardShell";
 import ChatClient from "./ChatClient";
 import { getSession } from "@/lib/session";
 import { neon } from "@neondatabase/serverless";
+import type { TxRow } from "@/lib/insights";
+
+interface DbRuleRow {
+  id: string;
+  trigger: string | null;
+  action: string | null;
+  amount: number | string | null;
+  isPercentage?: boolean | null;
+  is_percentage?: boolean | null;
+  status: string | null;
+  description: string | null;
+}
+
+interface DbTransactionRow {
+  amount: number | string | null;
+  type: string | null;
+  ruleId?: string | null;
+  rule_id?: string | null;
+  createdAt?: string | Date | null;
+  created_at?: string | Date | null;
+}
 
 export default async function ChatPage() {
   const session = await getSession();
@@ -35,19 +56,19 @@ export default async function ChatPage() {
   ]);
 
   // Normalise to camelCase so ChatClient never receives undefined fields
-  const rules = (rawRules as any[])
+  const rules = (rawRules as DbRuleRow[])
     .filter((r) => r != null && r.id != null)
     .map((r) => ({
-      id:          r.id,
-      trigger:     r.trigger     ?? "",
-      action:      r.action      ?? "",
-      amount:      Number(r.amount ?? 0),
+      id: r.id,
+      trigger: r.trigger ?? "",
+      action: r.action ?? "",
+      amount: Number(r.amount ?? 0),
       isPercentage: r.isPercentage ?? r.is_percentage ?? false,
-      status:      r.status      ?? "active",
+      status: r.status ?? "active",
       description: r.description ?? null,
     }));
 
-  const transactions = (rawTxs as any[])
+  const transactions: TxRow[] = (rawTxs as DbTransactionRow[])
     .filter((t) => t != null)
     .map((t) => ({
       amount: Number(t.amount ?? 0),

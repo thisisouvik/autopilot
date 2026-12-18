@@ -1,5 +1,3 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-nocheck
 "use client";
 
 import { useState, useEffect } from "react";
@@ -22,6 +20,37 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { horizonAccountUrl, IS_TESTNET, NETWORK_LABEL } from "@/lib/network";
+
+interface DashboardTxRow {
+  id: string;
+  type: string;
+  memo: string | null;
+  amount: number | string;
+  createdAt: string;
+  asset?: string;
+}
+
+interface AccountApiResponse {
+  publicKey?: string;
+  lastSeen?: string | null;
+  activeRules?: number;
+}
+
+type TransactionsApiResponse =
+  | DashboardTxRow[]
+  | {
+      transactions?: DashboardTxRow[];
+    };
+
+interface HorizonBalance {
+  asset_type: string;
+  asset_code?: string;
+  balance: string;
+}
+
+interface HorizonAccountResponse {
+  balances?: HorizonBalance[];
+}
 
 // ── Metric Tile ─────────────────────────────────────────────────────────────
 // Static lookup map — full class strings must be present as unbroken literals
@@ -73,7 +102,7 @@ function ActivityItem({
 }: {
   type: string;
   memo: string | null;
-  amount: number;
+  amount: number | string;
   createdAt: string;
   /** Rows written before asset tracking existed are XLM. */
   asset?: string;
@@ -145,7 +174,7 @@ export default function DashboardPage() {
   const [usdcBalance, setUsdcBalance] = useState("0");
   const [hasUsdcTrustline, setHasUsdcTrustline] = useState(false);
   const [isUnfunded, setIsUnfunded] = useState(false);
-  const [txRows, setTxRows] = useState<any[]>([]);
+  const [txRows, setTxRows] = useState<DashboardTxRow[]>([]);
   const [activeRules, setActiveRules] = useState(0);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [lastSeen, setLastSeen] = useState<string | null>(null);
@@ -172,13 +201,17 @@ export default function DashboardPage() {
         }
 
         // Safe JSON parse — avoids crash when server returns a 500 HTML body
-        const safeJson = async (res: Response) => {
+        const safeJson = async <T,>(res: Response): Promise<T | null> => {
           if (!res.ok) return null;
-          try { return await res.json(); } catch { return null; }
+          try {
+            return (await res.json()) as T;
+          } catch {
+            return null;
+          }
         };
 
-        const account  = await safeJson(accountRes);
-        const txData   = await safeJson(txRes);
+        const account = await safeJson<AccountApiResponse>(accountRes);
+        const txData = await safeJson<TransactionsApiResponse>(txRes);
 
         if (!account) {
           // Not logged in or backend error — stop loading so the dashboard
@@ -201,13 +234,13 @@ export default function DashboardPage() {
               horizonAccountUrl(userPublicKey)
             );
             if (horizonRes.ok) {
-              const horizonData = await horizonRes.json();
+              const horizonData = (await horizonRes.json()) as HorizonAccountResponse;
               const balances = horizonData.balances ?? [];
-              const native = balances.find((b: any) => b.asset_type === "native");
+              const native = balances.find((b) => b.asset_type === "native");
               setXlmBalance(native?.balance ?? "0");
               // USDC is held via a trustline, so it appears as a credit_alphanum4
               // entry rather than the native balance.
-              const usdc = balances.find((b: any) => b.asset_code === "USDC");
+              const usdc = balances.find((b) => b.asset_code === "USDC");
               setUsdcBalance(usdc?.balance ?? "0");
               setHasUsdcTrustline(Boolean(usdc));
               setIsUnfunded(false);
@@ -242,15 +275,15 @@ export default function DashboardPage() {
 
   // Totals are per-asset: summing XLM and USDC amounts into one figure would be
   // meaningless, since they are different currencies at different prices.
-  const sumByAsset = (rows: any[], asset: string) =>
+  const sumByAsset = (rows: DashboardTxRow[], asset: string) =>
     rows
-      .filter((tx: any) => (tx.asset ?? "XLM") === asset)
-      .reduce((sum: number, tx: any) => sum + Number(tx.amount), 0);
+      .filter((tx) => (tx.asset ?? "XLM") === asset)
+      .reduce((sum, tx) => sum + Number(tx.amount), 0);
 
   const savedRows = txRows.filter(
-    (tx: any) => tx.type === "save" && new Date(tx.createdAt) >= startOfMonth,
+    (tx) => tx.type === "save" && new Date(tx.createdAt) >= startOfMonth,
   );
-  const investedRows = txRows.filter((tx: any) => tx.type === "invest");
+  const investedRows = txRows.filter((tx) => tx.type === "invest");
 
   const savedThisMonth = sumByAsset(savedRows, "XLM");
   const savedThisMonthUsdc = sumByAsset(savedRows, "USDC");
@@ -288,7 +321,7 @@ export default function DashboardPage() {
     <DashboardShell publicKey={publicKey}>
       <div className="px-4 py-6 md:px-6 md:py-8 max-w-5xl mx-auto w-full">
         {/* Notification Banner */}
-        {lastSeen && txRows.filter((tx: any) => new Date(tx.createdAt) > new Date(lastSeen)).length > 0 && (
+        {lastSeen && txRows.filter((tx) => new Date(tx.createdAt) > new Date(lastSeen)).length > 0 && (
           <div className="mb-6 bg-blue-500/10 border border-blue-500/20 rounded-2xl p-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 rounded-full bg-blue-500/20 flex items-center justify-center">
@@ -296,7 +329,7 @@ export default function DashboardPage() {
               </div>
               <div>
                 <p className="text-sm text-white font-medium">Recent Automation Activity!</p>
-                <p className="text-xs text-blue-200">{txRows.filter((tx: any) => new Date(tx.createdAt) > new Date(lastSeen)).length} automated transaction(s) ran since your last visit.</p>
+                <p className="text-xs text-blue-200">{txRows.filter((tx) => new Date(tx.createdAt) > new Date(lastSeen)).length} automated transaction(s) ran since your last visit.</p>
               </div>
             </div>
             <button onClick={() => setLastSeen(new Date().toISOString())} className="text-xs font-medium text-blue-400 hover:text-blue-300">Dismiss</button>
@@ -438,7 +471,7 @@ export default function DashboardPage() {
             {txRows.length === 0 ? (
               <EmptyActivity hasActiveRules={activeRules > 0} />
             ) : (
-              txRows.map((tx: any) => (
+              txRows.map((tx) => (
                 <ActivityItem key={tx.id} type={tx.type} memo={tx.memo} amount={tx.amount} createdAt={tx.createdAt} asset={tx.asset ?? "XLM"} />
               ))
             )}

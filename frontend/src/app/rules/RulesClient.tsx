@@ -7,7 +7,7 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 
-interface Rule {
+export interface Rule {
   id: string;
   trigger: string;
   action: string;

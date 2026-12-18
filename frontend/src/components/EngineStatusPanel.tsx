@@ -1,6 +1,3 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-nocheck
-/* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
@@ -71,28 +68,49 @@ export default function EngineStatusPanel() {
   const [triggering, setTriggering] = useState(false);
   const [lastTrigger, setLastTrigger] = useState<{ count: number; ts: string } | null>(null);
 
-  const fetchStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (): Promise<EngineStatus | null> => {
     try {
       const res = await fetch("/api/autopilot/status", {
         credentials: "include",
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as Partial<EngineStatus>;
         // Guard: ensure recentTransactions is always an array
-        setStatus({
-          ...data,
-          recentTransactions: Array.isArray(data.recentTransactions) ? data.recentTransactions : [],
-        });
+        return {
+          enginePublicKey: data.enginePublicKey ?? "",
+          engineBalance: data.engineBalance ?? "N/A",
+          activeRules: data.activeRules ?? 0,
+          recentTransactions: Array.isArray(data.recentTransactions)
+            ? data.recentTransactions
+            : [],
+        };
       }
     } catch {}
-    setLoading(false);
+    return null;
   }, []);
 
+  const fetchStatus = useCallback(async () => {
+    const data = await loadStatus();
+    if (data) setStatus(data);
+    setLoading(false);
+  }, [loadStatus]);
+
   useEffect(() => {
-    fetchStatus();
-    const id = setInterval(fetchStatus, 30_000);
-    return () => clearInterval(id);
-  }, [fetchStatus]);
+    let active = true;
+    const sync = () => {
+      void loadStatus().then((data) => {
+        if (!active) return;
+        if (data) setStatus(data);
+        setLoading(false);
+      });
+    };
+    sync();
+    const id = setInterval(sync, 30_000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [loadStatus]);
 
   const triggerNow = async () => {
     setTriggering(true);

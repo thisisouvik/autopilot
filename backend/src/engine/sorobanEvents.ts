@@ -19,6 +19,7 @@ import { getDb } from "../lib/db";
 import { saveSorobanLedger, getSorobanLedger } from "../lib/redis";
 import { getVaultBalance } from "../stellar/vault";
 import { createChildLogger } from "../lib/logger";
+import { recordRpcError } from "../lib/metrics";
 
 const log = createChildLogger("sorobanEvents");
 
@@ -149,6 +150,7 @@ export async function pollSorobanEventsOnce(
       limit: 100,
     });
   } catch (err: any) {
+    recordRpcError("soroban_rpc");
     log.warn({ startLedger, err: err?.message }, "Failed to getEvents from Soroban RPC");
     return { eventsProcessed: 0, latestLedger: startLedger };
   }
@@ -247,6 +249,7 @@ export async function startSorobanEventListener(): Promise<() => void> {
       const latest = await server.getLatestLedger();
       currentLedger = Math.max(1, (latest.sequence ?? 0) - 10);
     } catch {
+      recordRpcError("soroban_rpc");
       currentLedger = 1;
     }
   }

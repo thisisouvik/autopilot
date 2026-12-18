@@ -10,6 +10,7 @@
  */
 
 import { Horizon, Asset } from "@stellar/stellar-sdk";
+import { recordRpcError } from "../lib/metrics";
 import {
   HORIZON_URL as CONFIG_HORIZON_URL,
   NETWORK_PASSPHRASE as CONFIG_NETWORK_PASSPHRASE,
@@ -89,6 +90,7 @@ export async function fetchAccountBalances(
     }));
   } catch (err: any) {
     if (err?.response?.status === 404) return []; // Unfunded account
+    recordRpcError("horizon");
     throw err;
   }
 }
@@ -119,6 +121,7 @@ export async function accountExists(publicKey: string): Promise<boolean> {
     return true;
   } catch (err: any) {
     if (err?.response?.status === 404) return false;
+    recordRpcError("horizon");
     throw err;
   }
 }
@@ -174,6 +177,7 @@ export async function fetchRecentPayments(
       }));
   } catch (err: any) {
     if (err?.response?.status === 404) return [];
+    recordRpcError("horizon");
     throw err;
   }
 }
@@ -182,8 +186,13 @@ export async function fetchRecentPayments(
 export async function submitTransaction(
   transaction: Parameters<Horizon.Server["submitTransaction"]>[0]
 ): Promise<string> {
-  const result = await getHorizon().submitTransaction(transaction);
-  return result.hash;
+  try {
+    const result = await getHorizon().submitTransaction(transaction);
+    return result.hash;
+  } catch (err) {
+    recordRpcError("horizon");
+    throw err;
+  }
 }
 
 /** Generate an explorer URL for a tx or account (useful in DB records). */

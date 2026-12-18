@@ -5,13 +5,7 @@ import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { getDb } from "../lib/db";
 import { buildAiContext, computeActivityStats, buildRuleContext } from "../lib/insights";
 import { createChildLogger } from "../lib/logger";
-import { safeCacheGet, safeCacheSet } from "../lib/cache";
-import {
-  CircuitBreaker,
-  CircuitOpenError,
-  isTransientUpstreamError,
-} from "../lib/circuitBreaker";
-import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
+import { recordRpcError } from "../lib/metrics";
 import Groq from "groq-sdk";
 
 const log = createChildLogger("routes:chat");
@@ -213,6 +207,7 @@ Return ONLY valid JSON, no markdown formatting.`;
 
       return reply.send({ rule: { ...ruleIntent, asset, trigger } });
     } catch (err: any) {
+      recordRpcError("groq");
       const reqLog = request.log?.child
         ? request.log.child({ module: "routes:chat", userId: request.user!.id })
         : log.child({ userId: request.user!.id });

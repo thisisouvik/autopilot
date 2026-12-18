@@ -15,10 +15,11 @@ import accountRoutes from "./routes/account";
 import autopilotRoutes from "./routes/autopilot";
 import vaultRoutes from "./routes/vault";
 import healthRoutes from "./routes/health";
+import metricsRoutes from "./routes/metrics";
 import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
 import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
-import { resolveRateLimitKey, resolveTierMax } from "./lib/rateLimit";
+import { registerHttpMetricsHooks } from "./lib/metrics";
 
 validateEnv();
 
@@ -65,6 +66,8 @@ server.register(rateLimit, {
   }),
 });
 
+registerHttpMetricsHooks(server);
+
 // Decorate request with user (from JWT)
 declare module "@fastify/jwt" {
   interface FastifyJWT {
@@ -85,6 +88,7 @@ server.register(accountRoutes, { prefix: "/api/account" });
 server.register(autopilotRoutes, { prefix: "/api/autopilot" });
 server.register(vaultRoutes, { prefix: "/api/vault" });
 server.register(healthRoutes);
+server.register(metricsRoutes);
 
 // Root info route — helpful if you accidentally open port 3001 in a browser
 server.get("/", async () => {
@@ -95,6 +99,8 @@ server.get("/", async () => {
     message: "This is the AutoPilot backend REST API. Open http://localhost:3000 to use the app.",
     endpoints: [
       "GET /health",
+      "GET /health/live",
+      "GET /health/ready",
       "POST /api/auth/challenge",
       "POST /api/auth/login",
       "POST /api/auth/logout",

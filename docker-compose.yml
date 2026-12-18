@@ -1,0 +1,37 @@
+# AutoPilot Docker Compose — Optional Monitoring Profile
+# Start monitoring services alongside your stack with:
+#   docker compose --profile monitoring up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: autopilot-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    ports:
+      - "127.0.0.1:9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: autopilot-uptime-kuma
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    volumes:
+      - uptime_kuma_data:/app/data
+    ports:
+      - "127.0.0.1:3002:3001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  prometheus_data:
+  uptime_kuma_data:

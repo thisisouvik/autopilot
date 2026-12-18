@@ -20,6 +20,7 @@ import { claimPayment, executeRuleTransaction } from "../lib/engine";
 import { doesPaymentMatchTrigger } from "../lib/paymentTrigger";
 import { readConfiguredLimit } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
+import { recordRuleExecution } from "../lib/metrics";
 import { checkSpendingLimit, recordSpend, rollbackSpend } from "./limitGuard";
 import { PAYMENT_QUEUE_NAME, PaymentJobData, CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
 
@@ -146,16 +147,17 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       continue;
     }
 
-    if (execStroops <= 0n) { console.log("[Processor] ⚠ Amount too small — skipping"); continue; }
+    if (execStroops <= 0n) { console.log("[Processor] ⚠ Amount too small — skipping"); recordRuleExecution("skipped", assetCode); continue; }
 
     ruleLog.info(
       { execAmount, assetCode, isPercentage: rule.isPercentage, ruleAmount: rule.amount, paymentAmount },
       "Calculated rule execution amount",
     );
 
-    if (execStroops <= 0) { ruleLog.info("Amount too small — skipping"); continue; }
+    if (execStroops <= 0) { ruleLog.info("Amount too small — skipping"); recordRuleExecution("skipped", assetCode); continue; }
     if (execStroops > paymentStroops) {
       ruleLog.info({ execAmount, paymentAmount }, "Rule amount exceeds payment — skipping");
+      recordRuleExecution("skipped", assetCode);
       continue;
     }
 
@@ -171,6 +173,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
 
     if (!destination) {
       ruleLog.warn({ action }, "No vault found — user must create one in the Vault tab");
+      recordRuleExecution("failed", assetCode);
       results.push({ ruleId: rule.id, status: "failed", error: "No vault found — create one in the Vault tab" });
       continue;
     }
@@ -190,12 +193,14 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       const limitCheck = await checkSpendingLimit(userId, execStroops, dailyLimitStroops, weeklyLimitStroops);
       if (!limitCheck.allowed) {
         ruleLog.info({ reason: limitCheck.reason }, "Rule blocked by spending limit");
+        recordRuleExecution("blocked", assetCode);
         results.push({ ruleId: rule.id, status: "blocked", reason: limitCheck.reason });
         continue;
       }
       limitReserved = limitCheck.reserved ?? false;
     } catch (limitErr: any) {
       ruleLog.error({ err: limitErr?.message }, "Spending limit check error (failing closed)");
+      recordRuleExecution("blocked", assetCode);
       results.push({ ruleId: rule.id, status: "blocked", reason: `Spending limit verification failed: ${limitErr?.message}` });
       continue;
     }
@@ -218,6 +223,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       } catch (insertErr: any) {
         if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
           ruleLog.info({ txHash }, "Duplicate txHash detected — skipping");
+          recordRuleExecution("skipped", assetCode);
           continue;
         }
         throw insertErr;
@@ -247,6 +253,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       }
 
       ruleLog.info({ action, execAmountStr, assetCode, txHash }, "Rule executed");
+      recordRuleExecution("executed", assetCode);
       results.push({ ruleId: rule.id, status: "executed", txHash, amount: execAmountStr, asset: assetCode, destination });
 
     } catch (txErr: any) {
@@ -257,6 +264,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         );
       }
       ruleLog.error({ err: txErr?.message ?? txErr }, "Rule transaction failed");
+      recordRuleExecution("failed", assetCode);
       results.push({ ruleId: rule.id, status: "failed", error: txErr?.message });
     }
   }
@@ -277,13 +285,19 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
 
   cronLog.info({ isPercentage }, "Processing cron rule job");
 
+  const cronAsset: SupportedAsset = job.data.asset === "USDC" ? "USDC" : "XLM";
+
   let execStroops: bigint;
   try {
     execStroops = parseToBaseUnits(amount, STELLAR_DECIMALS);
   } catch {
+    recordRuleExecution("skipped", cronAsset);
     return { status: "skipped", skipped: true, reason: "invalid_amount" };
   }
-  if (execStroops <= 0n) return { status: "skipped", skipped: true, reason: "zero_amount" };
+  if (execStroops <= 0n) {
+    recordRuleExecution("skipped", cronAsset);
+    return { status: "skipped", skipped: true, reason: "zero_amount" };
+  }
 
   const [userRows, vaults] = await Promise.all([
     sql`
@@ -294,7 +308,10 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       WHERE "userId" = ${userId}::uuid
     `,
   ]);
-  if (userRows.length === 0) return { status: "skipped", skipped: true, reason: "user_not_found" };
+  if (userRows.length === 0) {
+    recordRuleExecution("skipped", cronAsset);
+    return { status: "skipped", skipped: true, reason: "user_not_found" };
+  }
 
   const savingsVault = vaults.find((v: any) => v.type === "savings");
   const investVault  = vaults.find((v: any) => v.type === "investment");
@@ -310,6 +327,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
 
   if (!destination) {
     cronLog.warn({ action }, "No vault found for cron rule");
+    recordRuleExecution("failed", cronAsset);
     return { status: "failed", error: "No vault found — create one in the Vault tab" };
   }
 
@@ -334,19 +352,18 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
 
     if (!limitCheck.allowed) {
       cronLog.info({ reason: limitCheck.reason }, "Cron rule blocked by spending limit");
+      recordRuleExecution("blocked", cronAsset);
       return { status: "blocked", reason: limitCheck.reason };
     }
     limitReserved = limitCheck.reserved ?? false;
   } catch (limitErr: any) {
     cronLog.error({ err: limitErr?.message }, "Cron rule blocked due to limit verification error (failing closed)");
+    recordRuleExecution("blocked", cronAsset);
     return { status: "blocked", reason: `Spending limit verification error: ${limitErr?.message}` };
   }
 
   const execAmountStr = fromBaseUnits(execStroops, STELLAR_DECIMALS);
   const memoText = (memo ?? `AutoPilot:${action}:${formatDisplayUnits(execStroops, STELLAR_DECIMALS)}`).slice(0, 28);
-  // Scheduled rules carry their own asset (there is no incoming payment to
-  // infer it from); default to XLM so existing cron jobs are unaffected.
-  const cronAsset: SupportedAsset = job.data.asset === "USDC" ? "USDC" : "XLM";
 
   try {
     const txHash = await executeRuleTransaction(destination, execAmountStr, memoText, cronAsset);
@@ -361,6 +378,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     } catch (insertErr: any) {
       if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
         cronLog.info({ txHash }, "Duplicate cron txHash detected — skipping");
+        recordRuleExecution("skipped", cronAsset);
         return { status: "skipped", reason: "duplicate_txHash" };
       }
       throw insertErr;
@@ -386,6 +404,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       try { await recordSpend(userId, execStroops); } catch {}
     }
     cronLog.info({ action, execAmountStr, cronAsset, txHash }, "Cron rule executed");
+    recordRuleExecution("executed", cronAsset);
     return { status: "executed", txHash, amount: execAmountStr, destination };
   } catch (err: any) {
     if (limitReserved) {
@@ -394,6 +413,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       );
     }
     cronLog.error({ err: err?.message }, "Cron transaction failed");
+    recordRuleExecution("failed", cronAsset);
     throw err;
   }
 }

@@ -26,6 +26,12 @@ import { buildPage, parsePagination } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
 import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
 import { CircuitOpenError, isTransientUpstreamError } from "../lib/circuitBreaker";
+import { parseBody, parseParams } from "../schemas/common";
+import {
+  vaultPrepareWithdrawBodySchema,
+  vaultTypeParamsSchema,
+  vaultWithdrawBodySchema,
+} from "../schemas/vault";
 
 const log = createChildLogger("routes:vault");
 

@@ -80,7 +80,7 @@ export function createRedisLeaderClient(
     connectTimeout: 5_000,
   });
 
-  client.on("error", (err) => {
+  client.on("error", (err: unknown) => {
     log.warn(
       { err: err instanceof Error ? err.message : String(err) },
       "Leader lock Redis client error",
@@ -114,7 +114,7 @@ export class LeaderLock {
     this.client = client;
     this.key = options.key ?? DEFAULT_LEADER_LOCK_KEY;
     this.instanceId = options.instanceId ?? randomUUID();
-    this.ttlMs = options.ttlMs ?? DEFAULT_LEADER_LOCK_MS;
+    this.ttlMs = options.ttlMs ?? DEFAULT_LEADER_TTL_MS;
     this.renewIntervalMs = options.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
     this.retryIntervalMs = options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
   }

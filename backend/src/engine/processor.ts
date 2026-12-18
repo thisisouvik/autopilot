@@ -21,6 +21,14 @@ import { doesPaymentMatchTrigger } from "../lib/paymentTrigger";
 import { readConfiguredLimit } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
 import { recordRuleExecution } from "../lib/metrics";
+import {
+  STELLAR_DECIMALS,
+  formatDisplayUnits,
+  fromBaseUnits,
+  parseToBaseUnits,
+  percentageOf,
+  toBaseUnits,
+} from "../lib/money";
 import { checkSpendingLimit, recordSpend, rollbackSpend } from "./limitGuard";
 import { PAYMENT_QUEUE_NAME, PaymentJobData, CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
 
@@ -147,16 +155,21 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       continue;
     }
 
-    if (execStroops <= 0n) { console.log("[Processor] ⚠ Amount too small — skipping"); recordRuleExecution("skipped", assetCode); continue; }
+    if (execStroops <= 0n) {
+      ruleLog.info("Amount too small — skipping");
+      recordRuleExecution("skipped", assetCode);
+      continue;
+    }
+
+    const execAmountStr = fromBaseUnits(execStroops, STELLAR_DECIMALS);
 
     ruleLog.info(
-      { execAmount, assetCode, isPercentage: rule.isPercentage, ruleAmount: rule.amount, paymentAmount },
+      { execAmount: execAmountStr, assetCode, isPercentage: rule.isPercentage, ruleAmount: rule.amount, paymentAmount: amount },
       "Calculated rule execution amount",
     );
 
-    if (execStroops <= 0) { ruleLog.info("Amount too small — skipping"); recordRuleExecution("skipped", assetCode); continue; }
     if (execStroops > paymentStroops) {
-      ruleLog.info({ execAmount, paymentAmount }, "Rule amount exceeds payment — skipping");
+      ruleLog.info({ execAmount: execAmountStr, paymentAmount: amount }, "Rule amount exceeds payment — skipping");
       recordRuleExecution("skipped", assetCode);
       continue;
     }
@@ -259,7 +272,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     } catch (txErr: any) {
       // Transaction failed — roll back reserved spend in Redis
       if (limitReserved) {
-        await rollbackSpend(userId, execAmount).catch((rbErr) =>
+        await rollbackSpend(userId, execStroops).catch((rbErr) =>
           ruleLog.error({ err: rbErr?.message }, "Failed to rollback spend for rule")
         );
       }
@@ -279,7 +292,7 @@ async function processPaymentJob(job: Job<PaymentJobData>): Promise<ProcessPayme
 }
 
 export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCronResult> {
-  const { userId, ruleId, amount, action, memo } = job.data;
+  const { userId, ruleId, amount, action, memo, isPercentage } = job.data;
   const sql = getDb();
   const cronLog = log.child({ jobId: job.id, userId, ruleId });
 
@@ -408,7 +421,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     return { status: "executed", txHash, amount: execAmountStr, destination };
   } catch (err: any) {
     if (limitReserved) {
-      await rollbackSpend(userId, execAmount).catch((rbErr) =>
+      await rollbackSpend(userId, execStroops).catch((rbErr) =>
         cronLog.error({ err: rbErr?.message }, "Failed to rollback spend for cron rule")
       );
     }

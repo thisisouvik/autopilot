@@ -20,6 +20,12 @@ import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
 import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
 import { registerHttpMetricsHooks } from "./lib/metrics";
+import {
+  populateUserFromSession,
+  resolveRateLimitKey,
+  resolveTierMax,
+} from "./lib/rateLimit";
+import { closeIoredisClient, getIoredisClient } from "./lib/redis";
 
 validateEnv();
 
@@ -54,7 +60,15 @@ server.register(jwt, {
 
 server.register(cookie);
 
+// Decode session JWT cookie best-effort before @fastify/rate-limit runs so
+// authenticated requests key by wallet:<publicKey> rather than shared NAT IP.
+server.addHook("onRequest", populateUserFromSession);
+
+const rateLimitRedis = getIoredisClient();
+
 server.register(rateLimit, {
+  ...(rateLimitRedis ? { redis: rateLimitRedis } : {}),
+  nameSpace: "autopilot:rl:",
   max: (request) => resolveTierMax(request),
   timeWindow: "1 minute",
   keyGenerator: (request) => resolveRateLimitKey(request),
@@ -157,6 +171,7 @@ const start = async () => {
         await stopEngine();
       }
       await server.close();
+      await closeIoredisClient();
       process.exit(0);
     };
 

@@ -24,6 +24,8 @@ import {
 import { explorerUrl, NETWORK_LABEL } from "../config/network";
 import { buildPage, parsePagination } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
+import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
+import { CircuitOpenError, isTransientUpstreamError } from "../lib/circuitBreaker";
 
 const log = createChildLogger("routes:vault");
 
@@ -149,6 +151,15 @@ export default async function vaultRoutes(server: FastifyInstance) {
   // ── Get live balance ──────────────────────────────────────────────────
 
   server.get<{ Params: { type: string } }>("/:type/balance", async (request, reply) => {
+    const balanceAllowed = await enforceSlidingRateLimit(
+      reply,
+      `vault-balance:wallet:${request.user.publicKey}`,
+      RATE_LIMIT_TIERS.balance.max,
+      RATE_LIMIT_TIERS.balance.windowSecs,
+      "Too many balance requests. Please wait a moment.",
+    );
+    if (!balanceAllowed) return;
+
     const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
     if (!parsedParams.ok) return;
     const { type } = parsedParams.data;
@@ -185,6 +196,14 @@ export default async function vaultRoutes(server: FastifyInstance) {
         explorerUrl: balance.explorerUrl,
       });
     } catch (err: any) {
+      if (err instanceof CircuitOpenError || isTransientUpstreamError(err)) {
+        const retryAfter = err instanceof CircuitOpenError ? err.retryAfterSeconds : 30;
+        reply.header("Retry-After", String(retryAfter));
+        return reply.status(503).send({
+          error: "Stellar Horizon is temporarily unavailable. Please retry shortly.",
+          retryAfterSeconds: retryAfter,
+        });
+      }
       return reply.status(500).send({ error: err?.message });
     }
   });
@@ -234,6 +253,14 @@ export default async function vaultRoutes(server: FastifyInstance) {
         contractId: prepared.contractId,
       });
     } catch (err: any) {
+      if (err instanceof CircuitOpenError || isTransientUpstreamError(err)) {
+        const retryAfter = err instanceof CircuitOpenError ? err.retryAfterSeconds : 30;
+        reply.header("Retry-After", String(retryAfter));
+        return reply.status(503).send({
+          error: "Stellar Horizon is temporarily unavailable. Please retry shortly.",
+          retryAfterSeconds: retryAfter,
+        });
+      }
       return reply.status(500).send({ error: err?.message });
     }
   });

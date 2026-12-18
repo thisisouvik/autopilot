@@ -10,6 +10,16 @@ import Groq from "groq-sdk";
 
 const log = createChildLogger("routes:chat");
 
+export const USER_CONTEXT_CACHE_TTL_SECONDS = 60;
+
+export const groqCircuitBreaker = new CircuitBreaker({
+  name: "groq",
+  failureThreshold: 3,
+  resetTimeoutMs: 30_000,
+  maxRetries: 2,
+  baseDelayMs: 200,
+});
+
 /**
  * Load the aggregates the model needs to give personalised advice.
  *
@@ -17,6 +27,12 @@ const log = createChildLogger("routes:chat");
  * without personalisation, rather than breaking rule creation.
  */
 async function loadUserContext(userId: string): Promise<{ activity: string; rules: string }> {
+  const cacheKey = `chat:user_context:${userId}`;
+  const cached = await safeCacheGet<{ activity: string; rules: string }>(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   try {
     const sql = getDb();
     const [txRows, ruleRows] = await Promise.all([
@@ -37,10 +53,12 @@ async function loadUserContext(userId: string): Promise<{ activity: string; rule
       `,
     ]);
 
-    return {
+    const result = {
       activity: buildAiContext(computeActivityStats(txRows as any[])),
       rules: buildRuleContext(ruleRows as any[]),
     };
+    await safeCacheSet(cacheKey, result, USER_CONTEXT_CACHE_TTL_SECONDS);
+    return result;
   } catch (err) {
     log.error(
       { userId, err: err instanceof Error ? err.message : String(err) },
@@ -57,6 +75,15 @@ export default async function chatRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
 
   server.post("/", async (request: any, reply: any) => {
+    const chatAllowed = await enforceSlidingRateLimit(
+      reply,
+      `chat:wallet:${request.user!.publicKey}`,
+      RATE_LIMIT_TIERS.chat.max,
+      RATE_LIMIT_TIERS.chat.windowSecs,
+      "Too many AI chat requests. Please wait a minute.",
+    );
+    if (!chatAllowed) return;
+
     const parsedRequest = parseBody(chatRequestBodySchema, request.body, reply);
     if (!parsedRequest.ok) return;
     const { message } = parsedRequest.data;
@@ -125,17 +152,19 @@ Examples:
 Return ONLY valid JSON, no markdown formatting.`;
 
     try {
-      const completion = await groq.chat.completions.create({
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message },
-        ],
-        model: "llama-3.3-70b-versatile",
-        temperature: 0,
-        // Advice replies need more headroom than a bare rule object.
-        max_tokens: 512,
-        response_format: { type: "json_object" },
-      });
+      const completion = await groqCircuitBreaker.execute(() =>
+        groq.chat.completions.create({
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: message },
+          ],
+          model: "llama-3.3-70b-versatile",
+          temperature: 0,
+          // Advice replies need more headroom than a bare rule object.
+          max_tokens: 512,
+          response_format: { type: "json_object" },
+        }),
+      );
 
       const responseText = completion.choices[0]?.message?.content;
       const aiResult = parseChatAiOutput(responseText);
@@ -183,6 +212,19 @@ Return ONLY valid JSON, no markdown formatting.`;
         ? request.log.child({ module: "routes:chat", userId: request.user!.id })
         : log.child({ userId: request.user!.id });
       reqLog.error({ err: err?.message ?? String(err) }, "AI rule parsing failed");
+
+      if (err instanceof CircuitOpenError || isTransientUpstreamError(err)) {
+        const retryAfter =
+          err instanceof CircuitOpenError
+            ? err.retryAfterSeconds
+            : groqCircuitBreaker.getRetryAfterSeconds();
+        reply.header("Retry-After", String(retryAfter));
+        return reply.status(503).send({
+          error: "AI service is temporarily unavailable. Please retry shortly.",
+          retryAfterSeconds: retryAfter,
+        });
+      }
+
       return reply.status(500).send({ error: "Failed to parse rule intent via AI." });
     }
   });

@@ -19,9 +19,17 @@ import { getDb } from "../lib/db";
 import { saveSorobanLedger, getSorobanLedger } from "../lib/redis";
 import { getVaultBalance } from "../stellar/vault";
 import { createChildLogger } from "../lib/logger";
-import { recordRpcError } from "../lib/metrics";
+import { CircuitBreaker } from "../lib/circuitBreaker";
 
 const log = createChildLogger("sorobanEvents");
+
+export const sorobanCircuitBreaker = new CircuitBreaker({
+  name: "soroban_rpc",
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+  maxRetries: 1,
+  baseDelayMs: 150,
+});
 
 export interface ParsedSorobanEvent {
   contractId: string;
@@ -139,16 +147,18 @@ export async function pollSorobanEventsOnce(
 
   let response: any;
   try {
-    response = await server.getEvents({
-      startLedger,
-      filters: [
-        {
-          type: "contract",
-          contractIds,
-        },
-      ],
-      limit: 100,
-    });
+    response = await sorobanCircuitBreaker.execute(() =>
+      server.getEvents({
+        startLedger,
+        filters: [
+          {
+            type: "contract",
+            contractIds,
+          },
+        ],
+        limit: 100,
+      }),
+    );
   } catch (err: any) {
     recordRpcError("soroban_rpc");
     log.warn({ startLedger, err: err?.message }, "Failed to getEvents from Soroban RPC");

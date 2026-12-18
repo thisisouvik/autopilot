@@ -55,8 +55,15 @@ server.register(jwt, {
 server.register(cookie);
 
 server.register(rateLimit, {
-  max: 100,
+  max: (request) => resolveTierMax(request),
   timeWindow: "1 minute",
+  keyGenerator: (request) => resolveRateLimitKey(request),
+  skipOnError: true,
+  errorResponseBuilder: (_request, context) => ({
+    statusCode: 429,
+    error: "Too many requests. Please wait before retrying.",
+    retryAfter: Math.ceil(context.ttl / 1000),
+  }),
 });
 
 registerHttpMetricsHooks(server);

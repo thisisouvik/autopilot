@@ -29,6 +29,7 @@ import {
   TransactionBuilder,
   BASE_FEE,
   nativeToScVal,
+  scValToNative,
   rpc,
   StrKey,
 } from "@stellar/stellar-sdk";
@@ -36,6 +37,7 @@ import { createHash } from "crypto";
 import { loadKeypairFromBlob } from "./keypair";
 import { getDb } from "../lib/db";
 import { createChildLogger } from "../lib/logger";
+import { safeCacheGet, safeCacheSet } from "../lib/cache";
 
 const log = createChildLogger("stellar:vault");
 import {
@@ -48,6 +50,7 @@ import {
   withTimeout,
   XLM_ASSET,
   USDC_ASSET,
+  BALANCE_CACHE_TTL_SECONDS,
 } from "./horizon";
 import {
   explorerUrl,
@@ -231,22 +234,119 @@ export async function createVaultOnChain(
 
 // ── Vault balance ─────────────────────────────────────────────────────────
 
+/** Standard zero-sequence dummy account used strictly for read-only Soroban simulations. */
+const SIMULATION_SOURCE_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const STROOPS_PER_UNIT = 10_000_000;
+
+/**
+ * Query a single Stellar Asset Contract (SAC) token balance for a Soroban contract
+ * via a simulated read-only `balance(Address)` call on Soroban RPC.
+ */
+async function readSacBalance(
+  server: rpc.Server,
+  tokenContractId: string,
+  holderContractId: string
+): Promise<{ balance: number; ok: boolean }> {
+  try {
+    const sourceAccount = new Account(SIMULATION_SOURCE_ACCOUNT, "0");
+    const tokenContract = new Contract(tokenContractId);
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(
+        tokenContract.call("balance", new Address(holderContractId).toScVal())
+      )
+      .setTimeout(30)
+      .build();
+
+    const sim = await server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
+      return { balance: 0, ok: false };
+    }
+
+    const raw = scValToNative(sim.result.retval);
+    const stroops = typeof raw === "bigint" ? raw : BigInt(raw ?? 0);
+    return { balance: Number(stroops) / STROOPS_PER_UNIT, ok: true };
+  } catch (err: any) {
+    log.warn(
+      { holderContractId, tokenContractId, err: err?.message },
+      "Failed to simulate SAC balance read"
+    );
+    return { balance: 0, ok: false };
+  }
+}
+
+/**
+ * Fetch XLM and USDC SAC balances for a Soroban smart contract vault (C...).
+ * Uses the shared Valkey/Redis `stellar:balances:<id>` cache key.
+ */
+export async function getContractVaultBalance(
+  contractId: string,
+  rpcServer?: rpc.Server
+): Promise<VaultBalance> {
+  const cacheKey = `stellar:balances:${contractId}`;
+  const cached = await safeCacheGet<Array<{ asset: string; balance: string; isNative: boolean }>>(cacheKey);
+  if (cached) {
+    const xlmEntry = cached.find((b) => b.isNative);
+    const usdcEntry = cached.find((b) => b.asset.startsWith("USDC"));
+    return {
+      xlm: xlmEntry ? parseFloat(xlmEntry.balance) : 0,
+      usdc: usdcEntry ? parseFloat(usdcEntry.balance) : 0,
+      isActive: cached.length > 0,
+      explorerUrl: explorerUrl("contract", contractId),
+    };
+  }
+
+  const server = rpcServer ?? new rpc.Server(SOROBAN_RPC_URL, { allowHttp: true });
+  const xlmSacId = XLM_ASSET.contractId(NETWORK_PASSPHRASE);
+  const usdcSacId = USDC_ASSET.contractId(NETWORK_PASSPHRASE);
+
+  const [xlmRes, usdcRes] = await Promise.all([
+    readSacBalance(server, xlmSacId, contractId),
+    readSacBalance(server, usdcSacId, contractId),
+  ]);
+
+  const anyOk = xlmRes.ok || usdcRes.ok;
+  if (anyOk) {
+    await safeCacheSet(
+      cacheKey,
+      [
+        { asset: "XLM", balance: xlmRes.balance.toFixed(7), isNative: true },
+        { asset: "USDC", balance: usdcRes.balance.toFixed(7), isNative: false },
+      ],
+      BALANCE_CACHE_TTL_SECONDS
+    );
+  }
+
+  return {
+    xlm: xlmRes.balance,
+    usdc: usdcRes.balance,
+    isActive: anyOk || xlmRes.balance > 0 || usdcRes.balance > 0,
+    explorerUrl: explorerUrl("contract", contractId),
+  };
+}
+
 /** Get live XLM + USDC balance for a vault (Soroban smart contract or account) */
-export async function getVaultBalance(publicKey: string): Promise<VaultBalance> {
+export async function getVaultBalance(
+  publicKey: string,
+  rpcServer?: rpc.Server
+): Promise<VaultBalance> {
+  if (publicKey.startsWith("C")) {
+    return getContractVaultBalance(publicKey, rpcServer);
+  }
+
   const balances = await fetchAccountBalances(publicKey);
   const isActive = balances.length > 0;
 
   const xlmEntry = balances.find((b) => b.isNative);
   const usdcEntry = balances.find((b) => b.asset.startsWith("USDC:"));
 
-  const isContract = publicKey.startsWith("C");
-  const expType = isContract ? "contract" : "account";
-
   return {
     xlm: xlmEntry ? parseFloat(xlmEntry.balance) : 0,
     usdc: usdcEntry ? parseFloat(usdcEntry.balance) : 0,
     isActive,
-    explorerUrl: explorerUrl(expType, publicKey),
+    explorerUrl: explorerUrl("account", publicKey),
   };
 }
 

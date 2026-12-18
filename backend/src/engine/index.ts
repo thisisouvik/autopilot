@@ -15,15 +15,16 @@ import { startWorkers } from "./processor";
 import { startHorizonStreams } from "./horizonStream";
 import { startScheduler } from "./scheduler";
 import { startSorobanEventListener } from "./sorobanEvents";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("engine");
 
 export async function startEngine() {
   const hasRedis = !!process.env.REDIS_URL;
 
   if (!hasRedis) {
-    console.warn(
-      "[Engine] ⚠  REDIS_URL not set — BullMQ job queue and cron scheduler disabled.\n" +
-      "           Set REDIS_URL in backend/.env to enable full automation.\n" +
-      "           Get a free Redis DB at https://console.upstash.com"
+    log.warn(
+      "REDIS_URL not set — BullMQ job queue and cron scheduler disabled. Set REDIS_URL in backend/.env to enable full automation.",
     );
   }
 
@@ -38,7 +39,7 @@ export async function startEngine() {
         await cronWorker.close();
       });
     } catch (err: any) {
-      console.error("[Engine] ✗ Failed to start workers:", err.message);
+      log.error({ err: err?.message ?? err }, "Failed to start workers");
     }
   }
 
@@ -47,7 +48,7 @@ export async function startEngine() {
     const stopStreams = await startHorizonStreams();
     cleanupFns.push(stopStreams);
   } catch (err: any) {
-    console.error("[Engine] ✗ Failed to start Horizon streams:", err.message);
+    log.error({ err: err?.message ?? err }, "Failed to start Horizon streams");
   }
 
   // ── Start Soroban contract event poller
@@ -55,7 +56,7 @@ export async function startEngine() {
     const stopSoroban = await startSorobanEventListener();
     cleanupFns.push(stopSoroban);
   } catch (err: any) {
-    console.error("[Engine] ✗ Failed to start Soroban event poller:", err.message);
+    log.error({ err: err?.message ?? err }, "Failed to start Soroban event poller");
   }
 
   // ── Start cron scheduler (requires Redis for queuing)
@@ -64,18 +65,18 @@ export async function startEngine() {
       const stopScheduler = await startScheduler();
       cleanupFns.push(stopScheduler);
     } catch (err: any) {
-      console.error("[Engine] ✗ Failed to start scheduler:", err.message);
+      log.error({ err: err?.message ?? err }, "Failed to start scheduler");
     }
   }
 
-  console.log(`[Engine] 🚀 AutoPilot engine running${hasRedis ? " (full mode)" : " (no-Redis mode)"}`);
+  log.info({ mode: hasRedis ? "full" : "no-redis" }, "AutoPilot engine running");
 
   // Return cleanup function for graceful shutdown
   return async () => {
-    console.log("[Engine] 🛑 Shutting down…");
+    log.info("Shutting down engine");
     for (const fn of cleanupFns.reverse()) {
       try { await fn(); } catch {}
     }
-    console.log("[Engine] ✅ Shutdown complete");
+    log.info("Engine shutdown complete");
   };
 }

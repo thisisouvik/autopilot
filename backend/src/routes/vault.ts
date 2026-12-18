@@ -23,12 +23,9 @@ import {
 } from "../stellar/vault";
 import { explorerUrl, NETWORK_LABEL } from "../config/network";
 import { buildPage, parsePagination } from "../lib/pagination";
-import { parseBody, parseParams } from "../schemas/common";
-import {
-  vaultPrepareWithdrawBodySchema,
-  vaultTypeParamsSchema,
-  vaultWithdrawBodySchema,
-} from "../schemas/vault";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("routes:vault");
 
 export interface AuthUser {
   id: string;
@@ -139,7 +136,10 @@ export default async function vaultRoutes(server: FastifyInstance) {
         explorerUrl: explorerUrl(expType, publicKey),
       });
     } catch (err: any) {
-      console.error("[Vault] ✗ Failed to create %s vault:", type, err?.message);
+      const reqLog = request.log?.child
+        ? request.log.child({ module: "routes:vault", userId: request.user.id, vaultType: type })
+        : log.child({ userId: request.user.id, vaultType: type });
+      reqLog.error({ err: err?.message ?? "Unknown error" }, "Failed to create vault");
       return reply.status(500).send({
         error: `Failed to create vault: ${err?.message ?? "Unknown error"}`,
       });

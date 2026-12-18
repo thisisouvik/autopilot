@@ -19,16 +19,11 @@ import { getDb } from "../lib/db";
 import { claimPayment, executeRuleTransaction } from "../lib/engine";
 import { doesPaymentMatchTrigger } from "../lib/paymentTrigger";
 import { readConfiguredLimit } from "../lib/pagination";
-import {
-  formatDisplayUnits,
-  fromBaseUnits,
-  parseToBaseUnits,
-  percentageOf,
-  STELLAR_DECIMALS,
-  toBaseUnits,
-} from "../lib/money";
+import { createChildLogger } from "../lib/logger";
 import { checkSpendingLimit, recordSpend, rollbackSpend } from "./limitGuard";
 import { PAYMENT_QUEUE_NAME, PaymentJobData, CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
+
+const log = createChildLogger("processor");
 
 export type SupportedAsset = "XLM" | "USDC";
 
@@ -78,8 +73,9 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
   const { userId, publicKey, paymentHorizonId, amount, asset } = data;
   const sql = getDb();
   const maxRules = readConfiguredLimit("MAX_RULES_PER_USER", DEFAULT_MAX_RULES_PER_USER);
+  const paymentLog = log.child({ userId, paymentHorizonId, asset });
 
-  console.log(`[Processor] ⚡ Processing ${amount} ${asset} for ${publicKey.slice(0, 8)}…`);
+  paymentLog.info({ amount, publicKeyPrefix: publicKey.slice(0, 8) }, "Processing incoming payment");
 
   // ── Step 1: Fetch user + active rules
   const [userRows, rules] = await Promise.all([
@@ -93,11 +89,11 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
   ]);
 
   if (userRows.length === 0) {
-    console.warn(`[Processor] ⚠ User ${userId} not found`);
+    paymentLog.warn("User not found");
     return { skipped: true, reason: "user_not_found" };
   }
 
-  console.log(`[Processor] 📋 ${rules.length} active rule(s) for user ${userId.slice(0, 8)}…`);
+  paymentLog.info({ activeRuleCount: rules.length }, "Loaded active rules for user");
   if (rules.length === 0) return { skipped: true, reason: "no_rules" };
 
   const user = userRows[0];
@@ -134,8 +130,9 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
 
   // ── Step 4: Match + execute each rule
   for (const rule of rules) {
+    const ruleLog = paymentLog.child({ ruleId: rule.id });
     const triggerMatches = doesPaymentMatchTrigger(rule.trigger as string, asset);
-    console.log(`[Processor] 🔍 Rule "${rule.trigger}" | matches: ${triggerMatches}`);
+    ruleLog.debug({ trigger: rule.trigger, triggerMatches }, "Evaluated rule trigger");
     if (!triggerMatches) continue;
 
     const ruleAmountRaw = String(rule.amount);
@@ -151,11 +148,14 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
 
     if (execStroops <= 0n) { console.log("[Processor] ⚠ Amount too small — skipping"); continue; }
 
-    const execAmountStr = fromBaseUnits(execStroops, STELLAR_DECIMALS);
-    console.log(`[Processor] 💰 Exec: ${execAmountStr} ${assetCode} (${rule.isPercentage ? `${rule.amount}%` : "flat"} of ${amount})`);
+    ruleLog.info(
+      { execAmount, assetCode, isPercentage: rule.isPercentage, ruleAmount: rule.amount, paymentAmount },
+      "Calculated rule execution amount",
+    );
 
+    if (execStroops <= 0) { ruleLog.info("Amount too small — skipping"); continue; }
     if (execStroops > paymentStroops) {
-      console.log(`[Processor] ⚠ Rule amount ${execAmountStr} > payment ${amount} — skipping`);
+      ruleLog.info({ execAmount, paymentAmount }, "Rule amount exceeds payment — skipping");
       continue;
     }
 
@@ -170,7 +170,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     }
 
     if (!destination) {
-      console.warn(`[Processor] ⚠ No ${action} vault found — user must create one in the Vault tab`);
+      ruleLog.warn({ action }, "No vault found — user must create one in the Vault tab");
       results.push({ ruleId: rule.id, status: "failed", error: "No vault found — create one in the Vault tab" });
       continue;
     }
@@ -179,7 +179,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       // The unique paymentId constraint makes this claim atomic across workers.
       paymentClaimed = await claimPayment(paymentHorizonId, userId, sql);
       if (!paymentClaimed) {
-        console.log(`[Processor] ⏭ Already processed ${paymentHorizonId.slice(0, 16)}… — skipping`);
+        ruleLog.info("Payment already claimed by another worker — skipping");
         return { skipped: true, reason: "duplicate" };
       }
     }
@@ -189,19 +189,19 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     try {
       const limitCheck = await checkSpendingLimit(userId, execStroops, dailyLimitStroops, weeklyLimitStroops);
       if (!limitCheck.allowed) {
-        console.log(`[Processor] 🚫 Limit blocked rule ${rule.id}: ${limitCheck.reason}`);
+        ruleLog.info({ reason: limitCheck.reason }, "Rule blocked by spending limit");
         results.push({ ruleId: rule.id, status: "blocked", reason: limitCheck.reason });
         continue;
       }
       limitReserved = limitCheck.reserved ?? false;
     } catch (limitErr: any) {
-      console.error("[Processor] 🚫 Spending limit check error (failing closed):", limitErr?.message);
+      ruleLog.error({ err: limitErr?.message }, "Spending limit check error (failing closed)");
       results.push({ ruleId: rule.id, status: "blocked", reason: `Spending limit verification failed: ${limitErr?.message}` });
       continue;
     }
 
     const memo = (rule.memo as string | null) ?? `AutoPilot:${action}`.slice(0, 28);
-    console.log(`[Processor] 🚀 Sending ${execAmountStr} ${assetCode} → ${destination.slice(0, 8)}… (${action})`);
+    ruleLog.info({ execAmountStr, assetCode, action, destinationPrefix: destination.slice(0, 8) }, "Submitting rule transaction");
 
     try {
       // assetCode is non-null here — doesPaymentMatchTrigger() rejects unsupported assets.
@@ -217,7 +217,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         `;
       } catch (insertErr: any) {
         if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
-          console.log(`[Processor] ⏭ Duplicate txHash ${txHash} detected — skipping as it was already processed by another worker`);
+          ruleLog.info({ txHash }, "Duplicate txHash detected — skipping");
           continue;
         }
         throw insertErr;
@@ -238,7 +238,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
             AND "currentAmount" < "targetAmount"
         `;
       } catch (goalErr: any) {
-        console.warn(`[Processor] ⚠ Could not update goal for rule ${rule.id}:`, goalErr?.message);
+        ruleLog.warn({ err: goalErr?.message }, "Could not update goal for rule");
       }
 
       // If spend was not pre-reserved via checkSpendingLimit, record now
@@ -246,17 +246,17 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         try { await recordSpend(userId, execStroops); } catch {}
       }
 
-      console.log(`[Processor] ✅ Rule "${rule.action}" | ${execAmountStr} ${assetCode} → vault | tx: ${txHash.slice(0, 20)}…`);
+      ruleLog.info({ action, execAmountStr, assetCode, txHash }, "Rule executed");
       results.push({ ruleId: rule.id, status: "executed", txHash, amount: execAmountStr, asset: assetCode, destination });
 
     } catch (txErr: any) {
       // Transaction failed — roll back reserved spend in Redis
       if (limitReserved) {
-        await rollbackSpend(userId, execStroops).catch((rbErr) =>
-          console.error(`[Processor] ⚠ Failed to rollback spend for rule ${rule.id}:`, rbErr?.message)
+        await rollbackSpend(userId, execAmount).catch((rbErr) =>
+          ruleLog.error({ err: rbErr?.message }, "Failed to rollback spend for rule")
         );
       }
-      console.error(`[Processor] ✗ Tx failed for rule ${rule.id}:`, txErr?.message ?? txErr);
+      ruleLog.error({ err: txErr?.message ?? txErr }, "Rule transaction failed");
       results.push({ ruleId: rule.id, status: "failed", error: txErr?.message });
     }
   }
@@ -273,8 +273,9 @@ async function processPaymentJob(job: Job<PaymentJobData>): Promise<ProcessPayme
 export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCronResult> {
   const { userId, ruleId, amount, action, memo } = job.data;
   const sql = getDb();
+  const cronLog = log.child({ jobId: job.id, userId, ruleId });
 
-  console.log(`[Processor] ⏰ Cron job for rule ${ruleId}`);
+  cronLog.info({ isPercentage }, "Processing cron rule job");
 
   let execStroops: bigint;
   try {
@@ -308,7 +309,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
   }
 
   if (!destination) {
-    console.warn(`[Processor] ⚠ No ${action} vault found for cron rule ${ruleId} — user must create one in the Vault tab`);
+    cronLog.warn({ action }, "No vault found for cron rule");
     return { status: "failed", error: "No vault found — create one in the Vault tab" };
   }
 
@@ -332,12 +333,12 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     );
 
     if (!limitCheck.allowed) {
-      console.log(`[Processor] 🚫 Cron rule ${ruleId} blocked: ${limitCheck.reason}`);
+      cronLog.info({ reason: limitCheck.reason }, "Cron rule blocked by spending limit");
       return { status: "blocked", reason: limitCheck.reason };
     }
     limitReserved = limitCheck.reserved ?? false;
   } catch (limitErr: any) {
-    console.error(`[Processor] 🚫 Cron rule ${ruleId} blocked due to limit verification error (failing closed):`, limitErr?.message);
+    cronLog.error({ err: limitErr?.message }, "Cron rule blocked due to limit verification error (failing closed)");
     return { status: "blocked", reason: `Spending limit verification error: ${limitErr?.message}` };
   }
 
@@ -359,7 +360,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       `;
     } catch (insertErr: any) {
       if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
-        console.log(`[Processor] ⏭ Duplicate cron txHash ${txHash} detected — skipping`);
+        cronLog.info({ txHash }, "Duplicate cron txHash detected — skipping");
         return { status: "skipped", reason: "duplicate_txHash" };
       }
       throw insertErr;
@@ -378,21 +379,21 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
           AND "currentAmount" < "targetAmount"
       `;
     } catch (goalErr: any) {
-      console.warn(`[Processor] ⚠ Could not update goal for cron rule ${ruleId}:`, goalErr?.message);
+      cronLog.warn({ err: goalErr?.message }, "Could not update goal for cron rule");
     }
 
     if (!limitReserved) {
       try { await recordSpend(userId, execStroops); } catch {}
     }
-    console.log(`[Processor] ✅ Cron rule "${action}" | ${execAmountStr} ${cronAsset} → vault | tx: ${txHash.slice(0, 20)}…`);
+    cronLog.info({ action, execAmountStr, cronAsset, txHash }, "Cron rule executed");
     return { status: "executed", txHash, amount: execAmountStr, destination };
   } catch (err: any) {
     if (limitReserved) {
-      await rollbackSpend(userId, execStroops).catch((rbErr) =>
-        console.error(`[Processor] ⚠ Failed to rollback spend for cron rule ${ruleId}:`, rbErr?.message)
+      await rollbackSpend(userId, execAmount).catch((rbErr) =>
+        cronLog.error({ err: rbErr?.message }, "Failed to rollback spend for cron rule")
       );
     }
-    console.error(`[Processor] ✗ Cron tx failed:`, err?.message);
+    cronLog.error({ err: err?.message }, "Cron transaction failed");
     throw err;
   }
 }
@@ -414,18 +415,18 @@ export function startWorkers() {
   });
 
   paymentWorker.on("completed", (job, result) => {
-    console.log(`[Worker] ✓ Payment job ${job.id} done:`, JSON.stringify(result));
+    log.info({ jobId: job.id, result }, "Payment worker job completed");
   });
 
   paymentWorker.on("failed", (job, err) => {
-    console.error(`[Worker] ✗ Payment job ${job?.id} failed:`, err.message);
+    log.error({ jobId: job?.id, err: err.message }, "Payment worker job failed");
   });
 
   cronWorker.on("failed", (job, err) => {
-    console.error(`[Worker] ✗ Cron job ${job?.id} failed:`, err.message);
+    log.error({ jobId: job?.id, err: err.message }, "Cron worker job failed");
   });
 
-  console.log("[Worker] 🚀 BullMQ workers started (payment + cron)");
+  log.info("BullMQ workers started (payment + cron)");
 
   return { paymentWorker, cronWorker };
 }

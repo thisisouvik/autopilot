@@ -19,6 +19,9 @@ import { getDb } from "../lib/db";
 import { getCronQueue, CronJobData } from "./queue";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { readConfiguredLimit } from "../lib/pagination";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("scheduler");
 
 const DEFAULT_MAX_RULES_PER_USER = 20;
 
@@ -78,10 +81,11 @@ function registerCronRule(rule: {
   const expression = parseTriggerToCron(rule.trigger);
   if (!expression) return; // Not a time-based rule
 
-  console.log(`[Scheduler] ⏰ Registered cron rule ${rule.id.slice(0, 8)}… — "${expression}"`);
+  const ruleLog = log.child({ ruleId: rule.id, userId: rule.userId });
+  ruleLog.info({ expression }, "Registered cron rule");
 
   const task = cron.schedule(expression, async () => {
-    console.log(`[Scheduler] ⚡ Cron tick: rule ${rule.id.slice(0, 8)}… firing`);
+    ruleLog.info("Cron tick firing");
 
     const jobData: CronJobData = {
       userId: rule.userId,
@@ -144,18 +148,18 @@ async function syncCronSchedules() {
       if (!activeIds.has(ruleId)) {
         task.stop();
         activeCronJobs.delete(ruleId);
-        console.log(`[Scheduler] 🔕 Stopped cron for rule ${ruleId.slice(0, 8)}…`);
+        log.info({ ruleId }, "Stopped cron for inactive rule");
       }
     }
   } catch (err: any) {
-    console.error("[Scheduler] ✗ syncCronSchedules error:", err?.message);
+    log.error({ err: err?.message }, "syncCronSchedules error");
   }
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────
 
 export async function startScheduler() {
-  console.log("[Scheduler] 🕐 Starting cron scheduler…");
+  log.info("Starting cron scheduler");
 
   await syncCronSchedules();
 
@@ -166,6 +170,6 @@ export async function startScheduler() {
     clearInterval(intervalId);
     for (const task of activeCronJobs.values()) task.stop();
     activeCronJobs.clear();
-    console.log("[Scheduler] 🛑 All cron jobs stopped");
+    log.info("All cron jobs stopped");
   };
 }

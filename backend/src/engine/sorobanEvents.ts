@@ -18,6 +18,9 @@ import { SOROBAN_RPC_URL, VAULT_CONTRACT_ID } from "../config/network";
 import { getDb } from "../lib/db";
 import { saveSorobanLedger, getSorobanLedger } from "../lib/redis";
 import { getVaultBalance } from "../stellar/vault";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("sorobanEvents");
 
 export interface ParsedSorobanEvent {
   contractId: string;
@@ -146,7 +149,7 @@ export async function pollSorobanEventsOnce(
       limit: 100,
     });
   } catch (err: any) {
-    console.warn(`[SorobanEvents] ⚠ Failed to getEvents at ledger ${startLedger}:`, err?.message);
+    log.warn({ startLedger, err: err?.message }, "Failed to getEvents from Soroban RPC");
     return { eventsProcessed: 0, latestLedger: startLedger };
   }
 
@@ -163,9 +166,13 @@ export async function pollSorobanEventsOnce(
     const parsed = parseContractEvent(raw);
     if (parsed.type === "unknown") continue;
 
-    console.log(
-      `[SorobanEvents] 📡 Ingested event "${parsed.type}" for ${parsed.contractId.slice(0, 8)}… (tx: ${parsed.txHash.slice(0, 16)}…)`
-    );
+    const eventLog = log.child({
+      eventType: parsed.type,
+      contractId: parsed.contractId,
+      txHash: parsed.txHash,
+      ledger: parsed.ledger,
+    });
+    eventLog.info("Ingested Soroban contract event");
 
     // Find linked vault in database
     const vaultRows = await sql`
@@ -176,11 +183,12 @@ export async function pollSorobanEventsOnce(
     `;
 
     if (vaultRows.length === 0) {
-      console.log(`[SorobanEvents] Contract ${parsed.contractId.slice(0, 8)} not linked to a user vault — skipping DB record`);
+      eventLog.info("Contract not linked to a user vault — skipping DB record");
       continue;
     }
 
     const vault = vaultRows[0];
+    const vaultEventLog = eventLog.child({ userId: vault.userId, vaultId: vault.id });
     const amountStr = formatStroopAmount(parsed.data.rawAmount);
     const asset = "XLM"; // default native token SAC
     const memoText = parsed.data.memo ?? `Soroban ${parsed.type}`;
@@ -196,7 +204,7 @@ export async function pollSorobanEventsOnce(
           ON CONFLICT ("txHash") DO NOTHING
         `;
       } catch (insertErr: any) {
-        console.warn(`[SorobanEvents] ⚠ Failed to insert AutomatedTransaction for tx ${parsed.txHash}:`, insertErr?.message);
+        vaultEventLog.warn({ err: insertErr?.message }, "Failed to insert AutomatedTransaction for Soroban event");
       }
     }
 
@@ -211,9 +219,9 @@ export async function pollSorobanEventsOnce(
           "updatedAt" = NOW()
         WHERE id = ${vault.id}::uuid
       `;
-      console.log(`[SorobanEvents] ⚖ Reconciled balance for vault ${vault.publicKey.slice(0, 8)}… (${balance.xlm} XLM, ${balance.usdc} USDC)`);
+      vaultEventLog.info({ xlm: balance.xlm, usdc: balance.usdc }, "Reconciled Soroban vault balance");
     } catch (balErr: any) {
-      console.warn(`[SorobanEvents] ⚠ Failed to reconcile balance for ${vault.publicKey}:`, balErr?.message);
+      vaultEventLog.warn({ err: balErr?.message }, "Failed to reconcile Soroban vault balance");
     }
 
     processedCount++;
@@ -229,7 +237,7 @@ export async function startSorobanEventListener(): Promise<() => void> {
   const server = new rpc.Server(SOROBAN_RPC_URL, { allowHttp: true });
   const sql = getDb();
 
-  console.log(`[SorobanEvents] 🚀 Starting Soroban contract event poller (${SOROBAN_RPC_URL})…`);
+  log.info({ sorobanRpcUrl: SOROBAN_RPC_URL }, "Starting Soroban contract event poller");
 
   let isRunning = true;
   let currentLedger: number | null = await getSorobanLedger("global");
@@ -266,13 +274,13 @@ export async function startSorobanEventListener(): Promise<() => void> {
         await saveSorobanLedger("global", currentLedger).catch(() => {});
       }
     } catch (err: any) {
-      console.error("[SorobanEvents] ✗ Poller error:", err?.message);
+      log.error({ err: err?.message }, "Soroban event poller error");
     }
   }, 5000);
 
   return () => {
     isRunning = false;
     clearInterval(pollInterval);
-    console.log("[SorobanEvents] 🛑 Soroban event poller stopped");
+    log.info("Soroban event poller stopped");
   };
 }

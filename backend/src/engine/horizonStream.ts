@@ -20,6 +20,9 @@ import { saveHorizonCursor, getHorizonCursor } from "../lib/redis";
 import { getPaymentQueue, PaymentJobData } from "./queue";
 import { processPaymentDirect } from "./processor";
 import { getDb } from "../lib/db";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("horizonStream");
 
 interface StreamHandle {
   close: () => void;
@@ -37,11 +40,14 @@ function scheduleReconnect(userId: string, publicKey: string) {
     try { handle.close(); } catch {}
   }
 
-  console.log(`[Stream] 🔄 Reconnecting stream for ${publicKey.slice(0, 8)} in ${delay}ms...`);
+  const streamLog = log.child({ userId, publicKeyPrefix: publicKey.slice(0, 8) });
+  streamLog.info({ delayMs: delay }, "Scheduling Horizon stream reconnect");
 
   const timeoutId = setTimeout(() => {
     activeStreams.delete(publicKey);
-    openStream(userId, publicKey).catch(console.error);
+    openStream(userId, publicKey).catch((err) =>
+      streamLog.error({ err: err?.message ?? String(err) }, "Reconnect openStream failed"),
+    );
   }, delay);
 
   activeStreams.set(publicKey, {
@@ -59,8 +65,9 @@ async function openStream(userId: string, publicKey: string) {
 
   // Resume from last cursor if available
   const cursor = (await getHorizonCursor(publicKey)) ?? "now";
+  const streamLog = log.child({ userId, publicKeyPrefix: publicKey.slice(0, 8) });
 
-  console.log(`[Stream] 👀 Watching ${publicKey.slice(0, 8)}… (cursor: ${cursor})`);
+  streamLog.info({ cursor }, "Watching Horizon stream");
 
   try {
     const closeFn = getHorizon()
@@ -78,9 +85,8 @@ async function openStream(userId: string, publicKey: string) {
             ? "XLM"
             : `${record.asset_code}:${record.asset_issuer}`;
 
-          console.log(
-            `[Stream] 💸 Payment detected | ${record.amount} ${asset} → ${publicKey.slice(0, 8)}…`
-          );
+          const msgLog = streamLog.child({ paymentHorizonId: record.id, asset });
+          msgLog.info({ amount: record.amount }, "Incoming Horizon payment detected");
 
           // Save cursor so we can resume on restart (best-effort)
           try {
@@ -100,9 +106,9 @@ async function openStream(userId: string, publicKey: string) {
           // ─── PRIMARY: Process DIRECTLY without needing Redis/BullMQ ───
           try {
             const result = await processPaymentDirect(jobData);
-            console.log(`[Stream] ✅ Direct processing done:`, JSON.stringify(result));
+            msgLog.info({ result }, "Direct payment processing completed");
           } catch (directErr: any) {
-            console.error(`[Stream] ✗ Direct processing failed:`, directErr?.message);
+            msgLog.error({ err: directErr?.message }, "Direct payment processing failed");
           }
 
           // ─── SECONDARY: Also try BullMQ for retry reliability (best-effort) ───
@@ -114,14 +120,14 @@ async function openStream(userId: string, publicKey: string) {
             );
           } catch (queueErr: any) {
             // This is fine — direct processing already ran above
-            console.warn(`[Stream] ⚠ BullMQ queue unavailable (Redis not connected): ${queueErr?.message}`);
+            msgLog.warn({ err: queueErr?.message }, "BullMQ queue unavailable (Redis not connected)");
           }
         },
         onerror: (err: any) => {
           const msg = err?.message ?? String(err);
           // Ignore "Account not found" (unfunded testnet wallets)
           if (msg.includes("404") || msg.includes("Not Found")) return;
-          console.error(`[Stream] ✗ Error on ${publicKey.slice(0, 8)}…:`, msg);
+          streamLog.error({ err: msg }, "Horizon stream error");
 
           scheduleReconnect(userId, publicKey);
         },
@@ -132,7 +138,7 @@ async function openStream(userId: string, publicKey: string) {
   } catch (err: any) {
     // 404 = account not funded yet — silently skip
     if (err?.response?.status === 404 || err?.message?.includes("404")) return;
-    console.error(`[Stream] ✗ Failed to open stream for ${publicKey.slice(0, 8)}…:`, err?.message);
+    streamLog.error({ err: err?.message }, "Failed to open Horizon stream");
     scheduleReconnect(userId, publicKey);
   }
 }
@@ -161,24 +167,24 @@ async function syncStreams() {
     // Close streams for wallets that no longer have active rules
     for (const [pk, handle] of activeStreams) {
       if (!activeKeys.has(pk)) {
-        console.log(`[Stream] 🔕 Closing stream for ${pk.slice(0, 8)}… (no active rules)`);
+        log.info({ publicKeyPrefix: pk.slice(0, 8) }, "Closing stream (no active rules)");
         handle.close();
         activeStreams.delete(pk);
       }
     }
 
     if (rows.length > 0) {
-      console.log(`[Stream] 📡 Watching ${activeStreams.size} wallet(s)`);
+      log.info({ activeStreamCount: activeStreams.size }, "Synced Horizon wallet streams");
     }
   } catch (err: any) {
-    console.error("[Stream] ✗ syncStreams error:", err?.message);
+    log.error({ err: err?.message }, "syncStreams error");
   }
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────
 
 export async function startHorizonStreams() {
-  console.log("[Stream] 🌊 Starting Horizon SSE stream manager…");
+  log.info("Starting Horizon SSE stream manager");
 
   // Initial sync
   await syncStreams();
@@ -193,6 +199,6 @@ export async function startHorizonStreams() {
       handle.close();
       activeStreams.delete(pk);
     }
-    console.log("[Stream] 🛑 All Horizon streams closed");
+    log.info("All Horizon streams closed");
   };
 }

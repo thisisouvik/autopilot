@@ -1,4 +1,8 @@
 // @ts-nocheck
+import { createChildLogger } from "./logger";
+
+const log = createChildLogger("secrets");
+
 /**
  * Resolves the engine hot-wallet secret key securely.
  * Supports HashiCorp Vault, AWS Secrets Manager (via Lambda extension), or falls back to ENV.
@@ -16,7 +20,7 @@ export async function getEngineSecret(): Promise<string> {
         if (data.SecretString) return data.SecretString;
       }
     } catch (err) {
-      console.error("[Secrets] Failed to fetch from AWS Secrets Manager:", err);
+      log.error({ err: err instanceof Error ? err.message : String(err) }, "Failed to fetch from AWS Secrets Manager");
     }
   }
 
@@ -33,7 +37,7 @@ export async function getEngineSecret(): Promise<string> {
         }
       }
     } catch (err) {
-      console.error("[Secrets] Failed to fetch from HashiCorp Vault:", err);
+      log.error({ err: err instanceof Error ? err.message : String(err) }, "Failed to fetch from HashiCorp Vault");
     }
   }
 

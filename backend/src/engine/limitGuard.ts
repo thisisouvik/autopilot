@@ -12,12 +12,9 @@
  */
 
 import { getRedis } from "../lib/redis";
-import {
-  formatDisplayUnits,
-  fromBaseUnits,
-  parseToBaseUnits,
-  STELLAR_DECIMALS,
-} from "../lib/money";
+import { createChildLogger } from "../lib/logger";
+
+const log = createChildLogger("limitGuard");
 
 export type AmountInput = bigint | string | number;
 
@@ -192,7 +189,7 @@ export async function checkSpendingLimit(
     // Within limits and atomically reserved
     return { allowed: true, reserved: true };
   } catch (err: any) {
-    console.error("[LimitGuard] Redis error during spending limit check:", err?.message);
+    log.error({ userId, err: err?.message }, "Redis error during spending limit check");
     if (hasLimits) {
       // Fail-closed on Redis operation error when user has spending limits configured
       return {
@@ -228,7 +225,7 @@ export async function rollbackSpend(userId: string, amount: AmountInput): Promis
       decr(wk, redisDelta),
     ]);
   } catch (err: any) {
-    console.error(`[LimitGuard] Failed to rollback spend for user ${userId}:`, err?.message);
+    log.error({ userId, err: err?.message }, "Failed to rollback spend");
   }
 }
 
@@ -260,7 +257,7 @@ export async function recordSpend(userId: string, amount: AmountInput): Promise<
         .exec(),
     ]);
   } catch (err: any) {
-    console.error(`[LimitGuard] Failed to record spend for user ${userId}:`, err?.message);
+    log.error({ userId, err: err?.message }, "Failed to record spend");
   }
 }
 

@@ -35,9 +35,15 @@ const mockRedis = {
   }),
 };
 
-vi.mock("../lib/redis", () => ({
-  getRedis: () => (mockRedisAvailable ? mockRedis : null),
-}));
+vi.mock("../lib/redis", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/redis")>();
+  return {
+    ...actual,
+    getRedis: () => (mockRedisAvailable ? mockRedis : null),
+  };
+});
+
+import { createIoRedisAdapter, createUpstashAdapter } from "../lib/redis";
 
 import {
   checkSpendingLimit,
@@ -177,6 +183,136 @@ describe("Spending Limit Guard (Fail-Closed & TOCTOU Prevention)", () => {
       // Cumulative spend must equal 30, never 60
       const spend = await getCurrentSpend(USER_ID);
       expect(spend.dailySpendXLM).toBe(30);
+    });
+  });
+
+  describe("Unified Dual-Mode Redis/Valkey Adapter (Issue #216)", () => {
+    it("supports identical atomic commands & pipeline across ioredis and Upstash adapters", async () => {
+      const mem = new Map<string, string | number>();
+
+      const fakeIoRedis = {
+        get: vi.fn(async (k: string) => (mem.has(k) ? String(mem.get(k)) : null)),
+        set: vi.fn(async (k: string, v: string) => {
+          mem.set(k, v);
+          return "OK";
+        }),
+        del: vi.fn(async (...keys: string[]) => {
+          let count = 0;
+          for (const k of keys) {
+            if (mem.delete(k)) count++;
+          }
+          return count;
+        }),
+        incr: vi.fn(async (k: string) => {
+          const next = Number(mem.get(k) ?? 0) + 1;
+          mem.set(k, next);
+          return next;
+        }),
+        incrby: vi.fn(async (k: string, n: number) => {
+          const next = Number(mem.get(k) ?? 0) + n;
+          mem.set(k, next);
+          return next;
+        }),
+        decrby: vi.fn(async (k: string, n: number) => {
+          const next = Number(mem.get(k) ?? 0) - n;
+          mem.set(k, next);
+          return next;
+        }),
+        expire: vi.fn(async () => 1),
+        ping: vi.fn(async () => "PONG"),
+        eval: vi.fn(async () => 1),
+        pipeline: () => {
+          const ops: Array<[Error | null, unknown]> = [];
+          const p = {
+            incrby: (k: string, n: number) => {
+              const next = Number(mem.get(k) ?? 0) + n;
+              mem.set(k, next);
+              ops.push([null, next]);
+              return p;
+            },
+            decrby: (k: string, n: number) => {
+              const next = Number(mem.get(k) ?? 0) - n;
+              mem.set(k, next);
+              ops.push([null, next]);
+              return p;
+            },
+            expire: () => {
+              ops.push([null, 1]);
+              return p;
+            },
+            exec: async () => ops,
+          };
+          return p;
+        },
+      };
+
+      const ioAdapter = createIoRedisAdapter(fakeIoRedis as any);
+      expect(ioAdapter.driver).toBe("ioredis");
+      expect(await ioAdapter.ping()).toBe("PONG");
+      expect(await ioAdapter.incrby("spend:test", 500)).toBe(500);
+      expect(await ioAdapter.decrby("spend:test", 200)).toBe(300);
+      expect(await ioAdapter.get("spend:test")).toBe("300");
+      expect(await ioAdapter.eval("return 1", ["k"], ["v"])).toBe(1);
+      expect(await ioAdapter.pipeline().incrby("spend:test", 100).expire("spend:test", 60).exec()).toEqual([400, 1]);
+
+      const upstashMem = new Map<string, string | number>();
+      const fakeUpstash = {
+        get: vi.fn(async (k: string) => upstashMem.get(k) ?? null),
+        set: vi.fn(async (k: string, v: string) => {
+          upstashMem.set(k, v);
+          return "OK";
+        }),
+        del: vi.fn(async (...keys: string[]) => keys.filter((k) => upstashMem.delete(k)).length),
+        incr: vi.fn(async (k: string) => {
+          const next = Number(upstashMem.get(k) ?? 0) + 1;
+          upstashMem.set(k, next);
+          return next;
+        }),
+        incrby: vi.fn(async (k: string, n: number) => {
+          const next = Number(upstashMem.get(k) ?? 0) + n;
+          upstashMem.set(k, next);
+          return next;
+        }),
+        decrby: vi.fn(async (k: string, n: number) => {
+          const next = Number(upstashMem.get(k) ?? 0) - n;
+          upstashMem.set(k, next);
+          return next;
+        }),
+        expire: vi.fn(async () => 1),
+        ping: vi.fn(async () => "PONG"),
+        eval: vi.fn(async () => 1),
+        pipeline: () => {
+          const ops: unknown[] = [];
+          const p = {
+            incrby: (k: string, n: number) => {
+              const next = Number(upstashMem.get(k) ?? 0) + n;
+              upstashMem.set(k, next);
+              ops.push(next);
+              return p;
+            },
+            decrby: (k: string, n: number) => {
+              const next = Number(upstashMem.get(k) ?? 0) - n;
+              upstashMem.set(k, next);
+              ops.push(next);
+              return p;
+            },
+            expire: () => {
+              ops.push(1);
+              return p;
+            },
+            exec: async () => ops,
+          };
+          return p;
+        },
+      };
+
+      const upstashAdapter = createUpstashAdapter(fakeUpstash as any);
+      expect(upstashAdapter.driver).toBe("upstash");
+      expect(await upstashAdapter.ping()).toBe("PONG");
+      expect(await upstashAdapter.incrby("spend:test", 500)).toBe(500);
+      expect(await upstashAdapter.decrby("spend:test", 200)).toBe(300);
+      expect(await upstashAdapter.eval("return 1", ["k"], ["v"])).toBe(1);
+      expect(await upstashAdapter.pipeline().incrby("spend:test", 100).expire("spend:test", 60).exec()).toEqual([400, 1]);
     });
   });
 });

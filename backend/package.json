@@ -16,6 +16,8 @@
     "gen-keypair": "tsx src/scripts/genKeypair.ts",
     "simulate": "tsx src/scripts/simulate-payment.ts",
     "e2e": "tsx src/scripts/e2e.ts",
+    "seed:load": "tsx src/scripts/seed-load-test.ts",
+    "load:burst": "tsx src/scripts/load-burst-worker.ts",
     "migrate:limits": "tsx src/migrations/addLimitsAndTxTable.ts",
     "migrate:asset": "tsx src/migrations/addAssetColumns.ts",
     "migrate:pagination": "tsx src/migrations/addPaginationIndexes.ts",

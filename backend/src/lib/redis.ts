@@ -23,29 +23,51 @@ export function getRedis(): Redis | null {
 }
 
 /**
- * Rate limit check using Redis sliding window.
- * Returns { allowed: boolean, remaining: number, resetInMs: number }
+ * Rate limit check using a Redis/Valkey sliding-window counter.
+ * Combines the current and previous fixed windows weighted by elapsed time
+ * so bursts across window boundaries cannot double the allowed quota.
  */
 export async function checkRateLimit(
   key: string,
   maxRequests = 100,
   windowSecs = 60
-): Promise<{ allowed: boolean; remaining: number }> {
+): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds: number }> {
   const redis = getRedis();
 
   // If Redis not configured, always allow (fallback)
-  if (!redis) return { allowed: true, remaining: maxRequests };
+  if (!redis) return { allowed: true, remaining: maxRequests, retryAfterSeconds: 0 };
 
-  const now = Date.now();
-  const windowKey = `rl:${key}:${Math.floor(now / (windowSecs * 1000))}`;
+  const nowMs = Date.now();
+  const windowMs = windowSecs * 1000;
+  const currentWindow = Math.floor(nowMs / windowMs);
+  const elapsedInWindowMs = nowMs % windowMs;
+  const prevWeight = (windowMs - elapsedInWindowMs) / windowMs;
 
-  const count = await redis.incr(windowKey);
-  if (count === 1) {
-    await redis.expire(windowKey, windowSecs);
+  const currentKey = `rl:${key}:${currentWindow}`;
+  const prevKey = `rl:${key}:${currentWindow - 1}`;
+
+  const [rawPrevCount, currCount] = await Promise.all([
+    redis.get<number | string>(prevKey),
+    redis.incr(currentKey),
+  ]);
+
+  if (currCount === 1) {
+    await redis.expire(currentKey, windowSecs * 2);
   }
 
-  const allowed = count <= maxRequests;
-  return { allowed, remaining: Math.max(0, maxRequests - count) };
+  const prevCount =
+    rawPrevCount === null || rawPrevCount === undefined
+      ? 0
+      : Number(rawPrevCount) || 0;
+
+  const weightedCount = prevCount * prevWeight + currCount;
+  const allowed = weightedCount <= maxRequests;
+  const remaining = Math.max(0, Math.floor(maxRequests - weightedCount));
+  const retryAfterSeconds = allowed
+    ? 0
+    : Math.max(1, Math.ceil((windowMs - elapsedInWindowMs) / 1000));
+
+  return { allowed, remaining, retryAfterSeconds };
 }
 
 /**

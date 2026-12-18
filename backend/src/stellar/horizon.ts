@@ -10,6 +10,8 @@
  */
 
 import { Horizon, Asset } from "@stellar/stellar-sdk";
+import { CircuitBreaker } from "../lib/circuitBreaker";
+import { safeCacheGet, safeCacheSet } from "../lib/cache";
 import {
   HORIZON_URL as CONFIG_HORIZON_URL,
   NETWORK_PASSPHRASE as CONFIG_NETWORK_PASSPHRASE,
@@ -30,6 +32,15 @@ export const HORIZON_URL = CONFIG_HORIZON_URL;
 // payment datasets; without a bound this can hang a request until the caller
 // times out (issue #2). Failing fast with a clear error is better than dropping.
 export const HORIZON_REQUEST_TIMEOUT_MS = 10_000;
+export const BALANCE_CACHE_TTL_SECONDS = 30;
+
+export const horizonCircuitBreaker = new CircuitBreaker({
+  name: "horizon",
+  failureThreshold: 5,
+  resetTimeoutMs: 30_000,
+  maxRetries: 2,
+  baseDelayMs: 200,
+});
 
 /**
  * Rejects `promise` if it does not settle within `ms`, with a clear timeout
@@ -79,14 +90,25 @@ export interface AccountBalance {
 export async function fetchAccountBalances(
   publicKey: string
 ): Promise<AccountBalance[]> {
-  try {
-    const account = await getHorizon().accounts().accountId(publicKey).call();
+  const cacheKey = `stellar:balances:${publicKey}`;
+  const cached = await safeCacheGet<AccountBalance[]>(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
-    return account.balances.map((b: any) => ({
+  try {
+    const account = await horizonCircuitBreaker.execute(() =>
+      getHorizon().accounts().accountId(publicKey).call()
+    );
+
+    const balances = account.balances.map((b: any) => ({
       asset: b.asset_type === "native" ? "XLM" : `${b.asset_code}:${b.asset_issuer}`,
       balance: b.balance,
       isNative: b.asset_type === "native",
     }));
+
+    await safeCacheSet(cacheKey, balances, BALANCE_CACHE_TTL_SECONDS);
+    return balances;
   } catch (err: any) {
     if (err?.response?.status === 404) return []; // Unfunded account
     throw err;
@@ -109,13 +131,15 @@ export async function fetchUSDCBalance(publicKey: string): Promise<number> {
 
 /** Load a full AccountResponse (needed for building transactions). */
 export async function loadAccount(publicKey: string) {
-  return getHorizon().loadAccount(publicKey);
+  return horizonCircuitBreaker.execute(() => getHorizon().loadAccount(publicKey));
 }
 
 /** Check if an account exists and is funded. */
 export async function accountExists(publicKey: string): Promise<boolean> {
   try {
-    await getHorizon().accounts().accountId(publicKey).call();
+    await horizonCircuitBreaker.execute(() =>
+      getHorizon().accounts().accountId(publicKey).call()
+    );
     return true;
   } catch (err: any) {
     if (err?.response?.status === 404) return false;
@@ -146,14 +170,16 @@ export async function fetchRecentPayments(
   limit = 20
 ): Promise<StellarPayment[]> {
   try {
-    const records = await withTimeout(
-      getHorizon()
-        .payments()
-        .forAccount(accountId)
-        .order("desc")
-        .limit(limit)
-        .call(),
-      HORIZON_REQUEST_TIMEOUT_MS
+    const records = await horizonCircuitBreaker.execute(() =>
+      withTimeout(
+        getHorizon()
+          .payments()
+          .forAccount(accountId)
+          .order("desc")
+          .limit(limit)
+          .call(),
+        HORIZON_REQUEST_TIMEOUT_MS
+      )
     );
 
     return records.records
@@ -182,7 +208,9 @@ export async function fetchRecentPayments(
 export async function submitTransaction(
   transaction: Parameters<Horizon.Server["submitTransaction"]>[0]
 ): Promise<string> {
-  const result = await getHorizon().submitTransaction(transaction);
+  const result = await horizonCircuitBreaker.execute(() =>
+    getHorizon().submitTransaction(transaction)
+  );
   return result.hash;
 }
 

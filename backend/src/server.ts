@@ -18,6 +18,7 @@ import healthRoutes from "./routes/health";
 import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
 import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
+import { resolveRateLimitKey, resolveTierMax } from "./lib/rateLimit";
 
 validateEnv();
 
@@ -53,8 +54,15 @@ server.register(jwt, {
 server.register(cookie);
 
 server.register(rateLimit, {
-  max: 100,
+  max: (request) => resolveTierMax(request),
   timeWindow: "1 minute",
+  keyGenerator: (request) => resolveRateLimitKey(request),
+  skipOnError: true,
+  errorResponseBuilder: (_request, context) => ({
+    statusCode: 429,
+    error: "Too many requests. Please wait before retrying.",
+    retryAfter: Math.ceil(context.ttl / 1000),
+  }),
 });
 
 // Decorate request with user (from JWT)

@@ -3,7 +3,7 @@ import { FastifyInstance } from "fastify";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import { getDb } from "../lib/db";
-import { checkRateLimit } from "../lib/redis";
+import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
 import { authChallengeBodySchema, authLoginBodySchema } from "../schemas/auth";
 import { parseBody } from "../schemas/common";
 
@@ -55,10 +55,23 @@ export default async function authRoutes(server: FastifyInstance) {
     const { publicKey } = parsed.data;
 
     const ip = request.ip ?? "unknown";
-    const { allowed } = await checkRateLimit(`auth-challenge:${ip}`, 10, 60);
-    if (!allowed) {
-      return reply.status(429).send({ error: "Too many authentication attempts. Please wait a minute." });
-    }
+    const ipOk = await enforceSlidingRateLimit(
+      reply,
+      `auth-challenge:${ip}`,
+      RATE_LIMIT_TIERS.auth.max,
+      RATE_LIMIT_TIERS.auth.windowSecs,
+      "Too many authentication attempts. Please wait a minute.",
+    );
+    if (!ipOk) return;
+
+    const walletOk = await enforceSlidingRateLimit(
+      reply,
+      `auth-challenge:wallet:${publicKey}`,
+      RATE_LIMIT_TIERS.auth.max,
+      RATE_LIMIT_TIERS.auth.windowSecs,
+      "Too many authentication attempts for this wallet. Please wait a minute.",
+    );
+    if (!walletOk) return;
 
     const id = randomUUID();
     const issuedAt = new Date();
@@ -97,12 +110,25 @@ export default async function authRoutes(server: FastifyInstance) {
     if (!parsed.ok) return;
     const { publicKey, challengeId, signature } = parsed.data;
 
-    // Rate limit: max 10 login attempts per IP per minute
+    // Rate limit: max 10 login attempts per IP and per wallet per minute
     const ip = request.ip ?? "unknown";
-    const { allowed } = await checkRateLimit(`login:${ip}`, 10, 60);
-    if (!allowed) {
-      return reply.status(429).send({ error: "Too many login attempts. Please wait a minute." });
-    }
+    const ipOk = await enforceSlidingRateLimit(
+      reply,
+      `login:${ip}`,
+      RATE_LIMIT_TIERS.auth.max,
+      RATE_LIMIT_TIERS.auth.windowSecs,
+      "Too many login attempts. Please wait a minute.",
+    );
+    if (!ipOk) return;
+
+    const walletOk = await enforceSlidingRateLimit(
+      reply,
+      `login:wallet:${publicKey}`,
+      RATE_LIMIT_TIERS.auth.max,
+      RATE_LIMIT_TIERS.auth.windowSecs,
+      "Too many login attempts for this wallet. Please wait a minute.",
+    );
+    if (!walletOk) return;
 
     let sql: ReturnType<typeof getDb>;
     let challenge: { message: string } | undefined;

@@ -61,7 +61,15 @@ server.register(jwt, {
 
 server.register(cookie);
 
+// Decode session JWT cookie best-effort before @fastify/rate-limit runs so
+// authenticated requests key by wallet:<publicKey> rather than shared NAT IP.
+server.addHook("onRequest", populateUserFromSession);
+
+const rateLimitRedis = getIoredisClient();
+
 server.register(rateLimit, {
+  ...(rateLimitRedis ? { redis: rateLimitRedis } : {}),
+  nameSpace: "autopilot:rl:",
   max: (request) => resolveTierMax(request),
   timeWindow: "1 minute",
   keyGenerator: (request) => resolveRateLimitKey(request),

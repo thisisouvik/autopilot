@@ -66,7 +66,7 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 
 import { checkRateLimit } from "../lib/redis";
 import { CircuitBreaker, CircuitOpenError } from "../lib/circuitBreaker";
-import { resolveRateLimitKey, resolveTierMax } from "../lib/rateLimit";
+import { populateUserFromSession, resolveRateLimitKey, resolveTierMax } from "../lib/rateLimit";
 import authRoutes from "../routes/auth";
 import chatRoutes, { groqCircuitBreaker } from "../routes/chat";
 import { fetchAccountBalances, horizonCircuitBreaker } from "../stellar/horizon";
@@ -313,5 +313,148 @@ describe("Sliding-Window Rate Limiting, Circuit Breaker & Caching (Issue #228)",
     expect(first).toEqual([{ asset: "XLM", balance: "42.5000000", isNative: true }]);
     expect(second).toEqual(first);
     expect(mockHorizonAccountCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates per-wallet rate-limit buckets for two users behind the same shared IP", async () => {
+    const sharedIp = "203.0.113.42";
+    const walletA = Keypair.random().publicKey();
+    const walletB = Keypair.random().publicKey();
+
+    const app = Fastify();
+    await app.register(import("@fastify/jwt"), {
+      secret: "test-jwt-secret",
+      cookie: { cookieName: "session", signed: false },
+    });
+    await app.register(import("@fastify/cookie"));
+    app.addHook("onRequest", populateUserFromSession);
+    await app.register(import("@fastify/rate-limit"), {
+      max: 2,
+      timeWindow: "1 minute",
+      keyGenerator: (request) => resolveRateLimitKey(request),
+    });
+
+    app.get("/api/rules", async (request) => ({
+      wallet: (request as { user?: { publicKey?: string } }).user?.publicKey ?? null,
+    }));
+    await app.ready();
+
+    const tokenA = app.jwt.sign({ id: "user-a", publicKey: walletA });
+    const tokenB = app.jwt.sign({ id: "user-b", publicKey: walletB });
+
+    try {
+      // User A exhausts their 2-request quota from sharedIp
+      const a1 = await app.inject({
+        method: "GET",
+        url: "/api/rules",
+        remoteAddress: sharedIp,
+        cookies: { session: tokenA },
+      });
+      const a2 = await app.inject({
+        method: "GET",
+        url: "/api/rules",
+        remoteAddress: sharedIp,
+        cookies: { session: tokenA },
+      });
+      const a3 = await app.inject({
+        method: "GET",
+        url: "/api/rules",
+        remoteAddress: sharedIp,
+        cookies: { session: tokenA },
+      });
+
+      expect(a1.statusCode).toBe(200);
+      expect(a2.statusCode).toBe(200);
+      expect(a3.statusCode).toBe(429);
+
+      // User B behind the exact same IP still has their own independent wallet bucket
+      const b1 = await app.inject({
+        method: "GET",
+        url: "/api/rules",
+        remoteAddress: sharedIp,
+        cookies: { session: tokenB },
+      });
+      expect(b1.statusCode).toBe(200);
+      expect(b1.json()).toEqual({ wallet: walletB });
+
+      // Invalid session cookie falls back cleanly to IP without throwing 500
+      const invalid = await app.inject({
+        method: "GET",
+        url: "/api/rules",
+        remoteAddress: "198.51.100.7",
+        cookies: { session: "not-a-valid-jwt" },
+      });
+      expect(invalid.statusCode).toBe(200);
+      expect(invalid.json()).toEqual({ wallet: null });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("shares @fastify/rate-limit counters across multiple API replicas via Redis store", async () => {
+    const sharedCounters = new Map<string, { value: number; pttl: number }>();
+
+    const createMockIoredis = () => ({
+      defineCommand: vi.fn(),
+      rateLimit: async (key: string, timeWindow: number, max: number) => {
+        const current = sharedCounters.get(key);
+        if (!current) {
+          sharedCounters.set(key, { value: 1, pttl: timeWindow });
+          return [1, timeWindow];
+        }
+        current.value += 1;
+        return [current.value, current.pttl];
+      },
+      quit: vi.fn(async () => "OK"),
+    });
+
+    const buildReplica = async () => {
+      const app = Fastify();
+      await app.register(import("@fastify/jwt"), {
+        secret: "test-jwt-secret",
+        cookie: { cookieName: "session", signed: false },
+      });
+      await app.register(import("@fastify/cookie"));
+      app.addHook("onRequest", populateUserFromSession);
+      await app.register(import("@fastify/rate-limit"), {
+        redis: createMockIoredis() as any,
+        nameSpace: "autopilot:rl:",
+        max: 2,
+        timeWindow: 60_000,
+        keyGenerator: (request) => resolveRateLimitKey(request),
+      });
+      app.get("/api/rules", async () => ({ ok: true }));
+      await app.ready();
+      return app;
+    };
+
+    const replica1 = await buildReplica();
+    const replica2 = await buildReplica();
+    const wallet = Keypair.random().publicKey();
+    const token = replica1.jwt.sign({ id: "shared-user", publicKey: wallet });
+
+    try {
+      const r1 = await replica1.inject({
+        method: "GET",
+        url: "/api/rules",
+        cookies: { session: token },
+      });
+      const r2 = await replica2.inject({
+        method: "GET",
+        url: "/api/rules",
+        cookies: { session: token },
+      });
+      const r3 = await replica1.inject({
+        method: "GET",
+        url: "/api/rules",
+        cookies: { session: token },
+      });
+
+      expect(r1.statusCode).toBe(200);
+      expect(r2.statusCode).toBe(200);
+      expect(r3.statusCode).toBe(429);
+    } finally {
+      await replica1.close();
+      await replica2.close();
+    }
   });
 });

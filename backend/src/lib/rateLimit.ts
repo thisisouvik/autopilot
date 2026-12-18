@@ -34,6 +34,37 @@ export const RATE_LIMIT_TIERS = {
 } as const;
 
 /**
+ * Best-effort JWT verification hook run in `onRequest` BEFORE `@fastify/rate-limit`.
+ * Populates `request.user` when a valid `session` cookie or Bearer token is present
+ * so `resolveRateLimitKey` keys by `wallet:<publicKey>` instead of collapsing all
+ * users behind a shared NAT IP into the same `ip:<address>` bucket.
+ * Invalid or missing tokens are silently ignored; route-level `verifyAuth` enforces auth.
+ */
+export async function populateUserFromSession(request: FastifyRequest): Promise<void> {
+  const existing = (request as { user?: { publicKey?: string } }).user;
+  if (existing?.publicKey) {
+    return;
+  }
+
+  const cookies = (request as { cookies?: Record<string, string | undefined> }).cookies;
+  const authHeader = request.headers?.authorization;
+  if (!cookies?.session && !authHeader) {
+    return;
+  }
+
+  const jwtVerify = (request as { jwtVerify?: () => Promise<unknown> }).jwtVerify;
+  if (typeof jwtVerify !== "function") {
+    return;
+  }
+
+  try {
+    await jwtVerify.call(request);
+  } catch {
+    // Best-effort only: let route-level verifyAuth handle invalid/expired tokens.
+  }
+}
+
+/**
  * Derive a per-wallet rate limit key when available, falling back to client IP.
  */
 export function resolveRateLimitKey(request: FastifyRequest): string {

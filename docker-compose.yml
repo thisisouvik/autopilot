@@ -1,8 +1,175 @@
-# AutoPilot Docker Compose — Optional Monitoring Profile
-# Start monitoring services alongside your stack with:
-#   docker compose --profile monitoring up -d
+# AutoPilot — Self-Hosted Open-Source Docker Compose Stack
+#
+# Core stack (Postgres 16, PgBouncer, Valkey 8, API, Worker, Caddy):
+#   cp .env.docker.example .env.docker
+#   docker compose --env-file .env.docker up -d --build
+#
+# Optional monitoring profile (Prometheus + Uptime Kuma):
+#   docker compose --env-file .env.docker --profile monitoring up -d
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: autopilot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-autopilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-autopilot_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-autopilot}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-autopilot} -d ${POSTGRES_DB:-autopilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - autopilot
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: autopilot-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-autopilot}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-autopilot_dev_password}
+      DB_NAME: ${POSTGRES_DB:-autopilot}
+      POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-1000}
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-20}
+      AUTH_TYPE: scram-sha-256
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U ${POSTGRES_USER:-autopilot} -d ${POSTGRES_DB:-autopilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - autopilot
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: autopilot-valkey
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - autopilot
+
+  autopilot-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: autopilot-backend:local
+    restart: unless-stopped
+    command: ["node", "dist/server.js"]
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 3001
+      EMBEDDED_WORKER: "false"
+      DATABASE_URL: ${DATABASE_URL:-postgresql://autopilot:autopilot_dev_password@pgbouncer:5432/autopilot?sslmode=disable}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379}
+      UPSTASH_REDIS_REST_URL: ${UPSTASH_REDIS_REST_URL:-}
+      UPSTASH_REDIS_REST_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-}
+      JWT_SECRET: ${JWT_SECRET}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      AUTOPILOT_PUBLIC_KEY: ${AUTOPILOT_PUBLIC_KEY}
+      AUTOPILOT_SECRET_KEY: ${AUTOPILOT_SECRET_KEY}
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY}
+      STELLAR_NETWORK: ${STELLAR_NETWORK:-testnet}
+      HORIZON_URL: ${HORIZON_URL:-}
+      SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-}
+      ENGINE_SECRET: ${ENGINE_SECRET:-}
+      METRICS_SECRET: ${METRICS_SECRET:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+    expose:
+      - "3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:3001/health/live || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - autopilot
+
+  autopilot-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: autopilot-backend:local
+    restart: unless-stopped
+    command: ["node", "dist/worker.js"]
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://autopilot:autopilot_dev_password@pgbouncer:5432/autopilot?sslmode=disable}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379}
+      UPSTASH_REDIS_REST_URL: ${UPSTASH_REDIS_REST_URL:-}
+      UPSTASH_REDIS_REST_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-}
+      JWT_SECRET: ${JWT_SECRET}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      AUTOPILOT_PUBLIC_KEY: ${AUTOPILOT_PUBLIC_KEY}
+      AUTOPILOT_SECRET_KEY: ${AUTOPILOT_SECRET_KEY}
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY}
+      STELLAR_NETWORK: ${STELLAR_NETWORK:-testnet}
+      HORIZON_URL: ${HORIZON_URL:-}
+      SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-}
+      ENGINE_SECRET: ${ENGINE_SECRET:-}
+    # Worker does not serve HTTP; disable the image's API healthcheck.
+    healthcheck:
+      disable: true
+    networks:
+      - autopilot
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: autopilot-caddy
+    restart: unless-stopped
+    depends_on:
+      autopilot-api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:-localhost}
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - autopilot
+
   prometheus:
     image: prom/prometheus:v2.55.1
     container_name: autopilot-prometheus
@@ -19,6 +186,8 @@ services:
       - "127.0.0.1:9090:9090"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - autopilot
 
   uptime-kuma:
     image: louislam/uptime-kuma:1
@@ -31,7 +200,17 @@ services:
       - "127.0.0.1:3002:3001"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - autopilot
 
 volumes:
+  postgres_data:
+  valkey_data:
+  caddy_data:
+  caddy_config:
   prometheus_data:
   uptime_kuma_data:
+
+networks:
+  autopilot:
+    driver: bridge

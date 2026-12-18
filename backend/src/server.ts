@@ -20,12 +20,19 @@ import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
 import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
 import { registerHttpMetricsHooks } from "./lib/metrics";
+import {
+  FASTIFY_LIMITS,
+  SHUTDOWN_TIMEOUT_MS,
+  drainWithTimeout,
+  registerSecurityHeaders,
+} from "./lib/security";
 
 validateEnv();
 
 const server = Fastify({
   loggerInstance: logger,
   ...FASTIFY_REQUEST_ID_OPTIONS,
+  ...FASTIFY_LIMITS,
   trustProxy: true,
 });
 
@@ -66,6 +73,7 @@ server.register(rateLimit, {
   }),
 });
 
+registerSecurityHeaders(server);
 registerHttpMetricsHooks(server);
 
 // Decorate request with user (from JWT)
@@ -134,12 +142,42 @@ const start = async () => {
     // Start the automation engine AFTER the HTTP server is up
     const stopEngine = await startEngine();
 
-    // Graceful shutdown on SIGTERM (Render, Railway, Docker)
+    // Graceful shutdown on SIGTERM / SIGINT (Render, Railway, Docker)
+    // Drains in-flight requests and stops background work within a bounded timeout.
+    // Note: Postgres uses @neondatabase/serverless (stateless HTTP) so no TCP pool close is needed.
+    let shuttingDown = false;
     const shutdown = async (signal: string) => {
-      server.log.info({ module: "server", signal }, "Shutdown signal received — shutting down gracefully");
-      await stopEngine();
-      await server.close();
-      process.exit(0);
+      if (shuttingDown) return;
+      shuttingDown = true;
+
+      server.log.info(
+        { module: "server", signal, timeoutMs: SHUTDOWN_TIMEOUT_MS },
+        "Shutdown signal received — draining connections gracefully",
+      );
+
+      try {
+        const drained = await drainWithTimeout(async () => {
+          await server.close();
+          await stopEngine();
+        }, SHUTDOWN_TIMEOUT_MS);
+
+        if (!drained) {
+          server.log.warn(
+            { module: "server", signal, timeoutMs: SHUTDOWN_TIMEOUT_MS },
+            "Graceful shutdown timed out — forcing exit",
+          );
+          process.exit(1);
+        }
+
+        server.log.info({ module: "server", signal }, "Graceful shutdown complete");
+        process.exit(0);
+      } catch (err) {
+        server.log.error(
+          { module: "server", signal, err: err instanceof Error ? err.message : String(err) },
+          "Error during graceful shutdown",
+        );
+        process.exit(1);
+      }
     };
 
     process.on("SIGTERM", () => shutdown("SIGTERM"));

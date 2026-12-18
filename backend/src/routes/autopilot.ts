@@ -66,6 +66,9 @@ export default async function autopilotRoutes(server: FastifyInstance) {
 
     let targetUserId: string | null = null;
 
+    const parsedBody = parseBody(autopilotMonitorBodySchema, request.body, reply);
+    if (!parsedBody.ok) return;
+
     if (!isEngineSecret) {
       try {
         await request.jwtVerify();
@@ -77,8 +80,8 @@ export default async function autopilotRoutes(server: FastifyInstance) {
       if (!targetUserId) {
         return reply.status(401).send({ error: "Unauthorized: Missing user session" });
       }
-    } else if (request.body?.userId) {
-      targetUserId = request.body.userId;
+    } else if (parsedBody.data.userId) {
+      targetUserId = parsedBody.data.userId;
     }
 
     const sql = getDb();

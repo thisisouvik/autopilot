@@ -1,9 +1,11 @@
 // @ts-nocheck
 import { FastifyInstance } from "fastify";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { Keypair } from "@stellar/stellar-sdk";
 import { getDb } from "../lib/db";
 import { checkRateLimit } from "../lib/redis";
+import { authChallengeBodySchema, authLoginBodySchema } from "../schemas/auth";
+import { parseBody } from "../schemas/common";
 
 // Single source of truth for the session lifetime (7 days). It must be identical
 // for the JWT `expiresIn` and the HttpOnly cookie `maxAge`, otherwise the browser
@@ -48,14 +50,9 @@ export default async function authRoutes(server: FastifyInstance) {
    * Creates a short-lived, one-time message bound to a Stellar public key.
    */
   server.post("/challenge", async (request: any, reply: any) => {
-    const { publicKey } = (request.body ?? {}) as { publicKey?: string };
-
-    if (!publicKey) {
-      return reply.status(400).send({ error: "publicKey is required" });
-    }
-    if (!StrKey.isValidEd25519PublicKey(publicKey)) {
-      return reply.status(400).send({ error: "Invalid Stellar public key format" });
-    }
+    const parsed = parseBody(authChallengeBodySchema, request.body, reply);
+    if (!parsed.ok) return;
+    const { publicKey } = parsed.data;
 
     const ip = request.ip ?? "unknown";
     const { allowed } = await checkRateLimit(`auth-challenge:${ip}`, 10, 60);
@@ -96,26 +93,9 @@ export default async function authRoutes(server: FastifyInstance) {
    * issuing a JWT stored in an HttpOnly cookie.
    */
   server.post("/login", async (request: any, reply: any) => {
-    const { publicKey, challengeId, signature } = (request.body ?? {}) as {
-      publicKey?: string;
-      challengeId?: string;
-      signature?: string;
-    };
-
-    if (!publicKey) {
-      return reply.status(400).send({ error: "publicKey is required" });
-    }
-
-    // Validate it's a real Stellar public key (G...)
-    if (!StrKey.isValidEd25519PublicKey(publicKey)) {
-      return reply.status(400).send({ error: "Invalid Stellar public key format" });
-    }
-    if (!challengeId || !signature) {
-      return reply.status(400).send({ error: "challengeId and signature are required" });
-    }
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)) {
-      return reply.status(400).send({ error: "Invalid challengeId format" });
-    }
+    const parsed = parseBody(authLoginBodySchema, request.body, reply);
+    if (!parsed.ok) return;
+    const { publicKey, challengeId, signature } = parsed.data;
 
     // Rate limit: max 10 login attempts per IP per minute
     const ip = request.ip ?? "unknown";

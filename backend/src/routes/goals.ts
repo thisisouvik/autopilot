@@ -2,8 +2,13 @@
 import { FastifyInstance } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
-import { parseRuleAsset } from "../lib/ruleAsset";
 import { buildPage, parsePagination, readConfiguredLimit } from "../lib/pagination";
+import { parseBody, parseParams } from "../schemas/common";
+import {
+  createGoalBodySchema,
+  goalParamsSchema,
+  updateGoalBodySchema,
+} from "../schemas/goals";
 
 const DEFAULT_MAX_GOALS_PER_USER = 50;
 
@@ -35,20 +40,10 @@ export default async function goalsRoutes(server: FastifyInstance) {
   });
 
   server.post("/", async (request: any, reply: any) => {
-    const body = request.body as any;
+    const parsed = parseBody(createGoalBodySchema, request.body, reply);
+    if (!parsed.ok) return;
+    const { name, targetAmount, emoji, asset } = parsed.data;
     const sql = getDb();
-
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    const targetAmount = parseFloat(body.targetAmount);
-
-    if (!name || isNaN(targetAmount) || targetAmount <= 0) {
-      return reply.status(400).send({ error: "Name and a positive target amount are required." });
-    }
-
-    if (name.length > 60) {
-      return reply.status(400).send({ error: "Goal name must be 60 characters or fewer." });
-    }
-
 
     const maxGoals = readConfiguredLimit("MAX_GOALS_PER_USER", DEFAULT_MAX_GOALS_PER_USER);
     const countRows = await sql`
@@ -63,24 +58,16 @@ export default async function goalsRoutes(server: FastifyInstance) {
       });
     }
 
-    // Goals are denominated in a single asset. Rejecting an unsupported value
-    // rather than defaulting keeps a typo from creating an XLM goal the user
-    // believes is in USDC. The DB CHECK constraint is the backstop.
-    const asset = parseRuleAsset(body.asset ?? "XLM");
-    if (!asset) {
-      return reply.status(400).send({ error: "asset must be either XLM or USDC" });
-    }
-
     const result = await sql`
       INSERT INTO "Goal" (
         "userId", name, "targetAmount", "currentAmount", emoji, asset
       )
       VALUES (
         ${request.user!.id}::uuid,
-        ${body.name},
-        ${body.targetAmount},
+        ${name},
+        ${targetAmount},
         0,
-        ${body.emoji || "🎯"},
+        ${emoji},
         ${asset}
       )
       RETURNING *
@@ -90,8 +77,13 @@ export default async function goalsRoutes(server: FastifyInstance) {
   });
 
   server.patch("/:id", async (request: any, reply: any) => {
-    const { id } = request.params as { id: string };
-    const body = request.body as any;
+    const parsedParams = parseParams(goalParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const parsedBody = parseBody(updateGoalBodySchema, request.body, reply);
+    if (!parsedBody.ok) return;
+
+    const { id } = parsedParams.data;
+    const body = parsedBody.data;
     const sql = getDb();
 
     // Verify ownership
@@ -114,7 +106,9 @@ export default async function goalsRoutes(server: FastifyInstance) {
   });
 
   server.delete("/:id", async (request: any, reply: any) => {
-    const { id } = request.params as { id: string };
+    const parsedParams = parseParams(goalParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { id } = parsedParams.data;
     const sql = getDb();
 
     const result = await sql`

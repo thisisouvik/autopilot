@@ -68,32 +68,30 @@ export default async function accountRoutes(server: FastifyInstance) {
   });
 
   server.patch("/", async (request: any, reply: any) => {
-    const body = request.body as any;
+    const parsed = parseBody(updateAccountBodySchema, request.body, reply);
+    if (!parsed.ok) return;
+    const body = parsed.data;
     const sql = getDb();
 
-    let dailyLimit = body.dailyLimit;
-    if (dailyLimit !== undefined && dailyLimit !== null) {
-      const parsed = parseFloat(dailyLimit);
-      if (isNaN(parsed) || parsed < 0) {
-        return reply.status(400).send({ error: "dailyLimit must be a positive number or null" });
-      }
-      dailyLimit = parsed.toString();
-    }
+    const dailyLimit =
+      body.dailyLimit === undefined
+        ? undefined
+        : body.dailyLimit === null
+          ? null
+          : body.dailyLimit.toString();
 
-    let weeklyLimit = body.weeklyLimit;
-    if (weeklyLimit !== undefined && weeklyLimit !== null) {
-      const parsed = parseFloat(weeklyLimit);
-      if (isNaN(parsed) || parsed < 0) {
-        return reply.status(400).send({ error: "weeklyLimit must be a positive number or null" });
-      }
-      weeklyLimit = parsed.toString();
-    }
+    const weeklyLimit =
+      body.weeklyLimit === undefined
+        ? undefined
+        : body.weeklyLimit === null
+          ? null
+          : body.weeklyLimit.toString();
 
     await sql`
       UPDATE "User"
       SET
-        "dailyLimit"  = CASE WHEN ${body.dailyLimit  !== undefined} THEN ${dailyLimit} ELSE "dailyLimit"  END,
-        "weeklyLimit" = CASE WHEN ${body.weeklyLimit !== undefined} THEN ${weeklyLimit} ELSE "weeklyLimit" END,
+        "dailyLimit"  = CASE WHEN ${body.dailyLimit  !== undefined} THEN ${dailyLimit ?? null} ELSE "dailyLimit"  END,
+        "weeklyLimit" = CASE WHEN ${body.weeklyLimit !== undefined} THEN ${weeklyLimit ?? null} ELSE "weeklyLimit" END,
         "plan"        = CASE WHEN ${body.plan        !== undefined} THEN ${body.plan        ?? 'free'} ELSE "plan"    END,
         "updatedAt"   = NOW()
       WHERE id = ${request.user!.id}::uuid

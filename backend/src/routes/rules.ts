@@ -4,6 +4,12 @@ import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { buildPage, parsePagination, readConfiguredLimit } from "../lib/pagination";
+import { parseBody, parseParams } from "../schemas/common";
+import {
+  createRuleBodySchema,
+  ruleParamsSchema,
+  updateRuleBodySchema,
+} from "../schemas/rules";
 
 const DEFAULT_MAX_RULES_PER_USER = 20;
 
@@ -35,7 +41,9 @@ export default async function rulesRoutes(server: FastifyInstance) {
   });
 
   server.post("/", async (request: any, reply: any) => {
-    const body = request.body as any;
+    const parsed = parseBody(createRuleBodySchema, request.body, reply);
+    if (!parsed.ok) return;
+    const body = parsed.data;
     const sql = getDb();
     const maxRules = readConfiguredLimit("MAX_RULES_PER_USER", DEFAULT_MAX_RULES_PER_USER);
 
@@ -66,11 +74,11 @@ export default async function rulesRoutes(server: FastifyInstance) {
         ${trigger},
         ${body.action},
         ${body.amount},
-        ${body.isPercentage ?? false},
+        ${body.isPercentage},
         ${body.limits ? JSON.stringify(body.limits) : null}::jsonb,
-        ${body.status ?? "active"},
-        ${body.memo ?? null},
-        ${body.description ?? null},
+        ${body.status},
+        ${body.memo ? body.memo : null},
+        ${body.description ? body.description : null},
         NOW(),
         NOW()
       )
@@ -81,8 +89,13 @@ export default async function rulesRoutes(server: FastifyInstance) {
   });
 
   server.patch("/:id", async (request: any, reply: any) => {
-    const { id } = request.params as { id: string };
-    const body = request.body as any;
+    const parsedParams = parseParams(ruleParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const parsedBody = parseBody(updateRuleBodySchema, request.body, reply);
+    if (!parsedBody.ok) return;
+
+    const { id } = parsedParams.data;
+    const body = parsedBody.data;
     const sql = getDb();
 
     // Verify ownership
@@ -111,7 +124,7 @@ export default async function rulesRoutes(server: FastifyInstance) {
     const result = await sql`
       UPDATE "Rule"
       SET 
-        status = CASE WHEN ${body.status !== undefined} THEN ${body.status} ELSE status END,
+        status = ${body.status},
         "updatedAt" = NOW()
       WHERE id = ${id}::uuid
       RETURNING *
@@ -121,7 +134,9 @@ export default async function rulesRoutes(server: FastifyInstance) {
   });
 
   server.delete("/:id", async (request: any, reply: any) => {
-    const { id } = request.params as { id: string };
+    const parsedParams = parseParams(ruleParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { id } = parsedParams.data;
     const sql = getDb();
 
     const rules = await sql`SELECT id FROM "Rule" WHERE id = ${id}::uuid AND "userId" = ${request.user!.id}::uuid`;

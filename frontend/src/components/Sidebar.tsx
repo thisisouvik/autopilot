@@ -1,5 +1,3 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-nocheck
 "use client";
 
 import Link from "next/link";
@@ -54,8 +52,12 @@ export default function Sidebar({ publicKey }: { publicKey: string }) {
       const res = await fetch("/api/account/disconnect", { method: "POST" });
       if (!res.ok) throw new Error("Failed to disconnect wallet. Please try again.");
       router.push("/onboarding");
-    } catch (err: any) {
-      setError(err?.message || "Failed to disconnect wallet. Please try again.");
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Failed to disconnect wallet. Please try again.",
+      );
       setDisconnecting(false);
     }
   };

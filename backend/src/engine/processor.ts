@@ -97,9 +97,23 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
   if (rules.length === 0) return { skipped: true, reason: "no_rules" };
 
   const user = userRows[0];
-  const dailyLimit  = user.dailyLimit  ? parseFloat(user.dailyLimit)  : null;
-  const weeklyLimit = user.weeklyLimit ? parseFloat(user.weeklyLimit) : null;
-  const paymentAmount = parseFloat(amount);
+  const dailyLimitStroops =
+    user.dailyLimit !== null && user.dailyLimit !== undefined && String(user.dailyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.dailyLimit), STELLAR_DECIMALS)
+      : null;
+  const weeklyLimitStroops =
+    user.weeklyLimit !== null && user.weeklyLimit !== undefined && String(user.weeklyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.weeklyLimit), STELLAR_DECIMALS)
+      : null;
+  let paymentStroops: bigint;
+  try {
+    paymentStroops = toBaseUnits(String(amount), STELLAR_DECIMALS);
+  } catch {
+    return { skipped: true, reason: "invalid_payment_amount" };
+  }
+  if (paymentStroops <= 0n) {
+    return { skipped: true, reason: "non_positive_payment_amount" };
+  }
   // Rules execute in the same asset that was received.
   const assetCode = parseAssetCode(asset);
 
@@ -121,17 +135,18 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     ruleLog.debug({ trigger: rule.trigger, triggerMatches }, "Evaluated rule trigger");
     if (!triggerMatches) continue;
 
-    const paymentStroops = Math.round(paymentAmount * 10000000);
-    const ruleAmountFloat = parseFloat(rule.amount);
-
-    let execStroops: number;
-    if (rule.isPercentage) {
-      execStroops = Math.round((paymentStroops * ruleAmountFloat) / 100);
-    } else {
-      execStroops = Math.round(ruleAmountFloat * 10000000);
+    const ruleAmountRaw = String(rule.amount);
+    let execStroops: bigint;
+    try {
+      execStroops = rule.isPercentage
+        ? percentageOf(paymentStroops, ruleAmountRaw)
+        : toBaseUnits(ruleAmountRaw, STELLAR_DECIMALS);
+    } catch (amountErr: any) {
+      console.warn(`[Processor] ⚠ Invalid rule amount "${ruleAmountRaw}" for rule ${rule.id}:`, amountErr?.message);
+      continue;
     }
 
-    const execAmount = execStroops / 10000000;
+    if (execStroops <= 0n) { console.log("[Processor] ⚠ Amount too small — skipping"); continue; }
 
     ruleLog.info(
       { execAmount, assetCode, isPercentage: rule.isPercentage, ruleAmount: rule.amount, paymentAmount },
@@ -143,8 +158,6 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       ruleLog.info({ execAmount, paymentAmount }, "Rule amount exceeds payment — skipping");
       continue;
     }
-
-    const execAmountStr = execAmount.toFixed(7);
 
     // ── Determine destination vault
     const action = (rule.action as string).toLowerCase();
@@ -174,7 +187,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     // ── Spending limit check (fail-closed, atomic reservation prevents TOCTOU race conditions)
     let limitReserved = false;
     try {
-      const limitCheck = await checkSpendingLimit(userId, execAmount, dailyLimit, weeklyLimit);
+      const limitCheck = await checkSpendingLimit(userId, execStroops, dailyLimitStroops, weeklyLimitStroops);
       if (!limitCheck.allowed) {
         ruleLog.info({ reason: limitCheck.reason }, "Rule blocked by spending limit");
         results.push({ ruleId: rule.id, status: "blocked", reason: limitCheck.reason });
@@ -200,7 +213,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
             (id, "userId", "ruleId", amount, type, asset, memo, "txHash", "createdAt")
           VALUES
             (gen_random_uuid(), ${userId}::uuid, ${rule.id}::uuid,
-             ${execAmount}, ${action}, ${assetCode}, ${memo}, ${txHash}, NOW())
+             ${execAmountStr}::numeric, ${action}, ${assetCode}, ${memo}, ${txHash}, NOW())
         `;
       } catch (insertErr: any) {
         if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
@@ -217,7 +230,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         await sql`
           UPDATE "Goal"
           SET
-            "currentAmount" = "currentAmount" + ${execAmount},
+            "currentAmount" = "currentAmount" + ${execAmountStr}::numeric,
             "updatedAt" = NOW()
           WHERE "linkedRuleId" = ${rule.id}::uuid
             AND "userId" = ${userId}::uuid
@@ -230,7 +243,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
 
       // If spend was not pre-reserved via checkSpendingLimit, record now
       if (!limitReserved) {
-        try { await recordSpend(userId, execAmount); } catch {}
+        try { await recordSpend(userId, execStroops); } catch {}
       }
 
       ruleLog.info({ action, execAmountStr, assetCode, txHash }, "Rule executed");
@@ -258,14 +271,19 @@ async function processPaymentJob(job: Job<PaymentJobData>): Promise<ProcessPayme
 }
 
 export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCronResult> {
-  const { userId, ruleId, amount, isPercentage, action, memo } = job.data;
+  const { userId, ruleId, amount, action, memo } = job.data;
   const sql = getDb();
   const cronLog = log.child({ jobId: job.id, userId, ruleId });
 
   cronLog.info({ isPercentage }, "Processing cron rule job");
 
-  const execAmount = amount;
-  if (execAmount <= 0) return { status: "skipped", skipped: true, reason: "zero_amount" };
+  let execStroops: bigint;
+  try {
+    execStroops = parseToBaseUnits(amount, STELLAR_DECIMALS);
+  } catch {
+    return { status: "skipped", skipped: true, reason: "invalid_amount" };
+  }
+  if (execStroops <= 0n) return { status: "skipped", skipped: true, reason: "zero_amount" };
 
   const [userRows, vaults] = await Promise.all([
     sql`
@@ -296,12 +314,22 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
   }
 
   const user = userRows[0];
+  const dailyLimitStroops =
+    user.dailyLimit !== null && user.dailyLimit !== undefined && String(user.dailyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.dailyLimit), STELLAR_DECIMALS)
+      : null;
+  const weeklyLimitStroops =
+    user.weeklyLimit !== null && user.weeklyLimit !== undefined && String(user.weeklyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.weeklyLimit), STELLAR_DECIMALS)
+      : null;
+
   let limitReserved = false;
   try {
     const limitCheck = await checkSpendingLimit(
-      userId, execAmount,
-      user.dailyLimit ? parseFloat(user.dailyLimit) : null,
-      user.weeklyLimit ? parseFloat(user.weeklyLimit) : null
+      userId,
+      execStroops,
+      dailyLimitStroops,
+      weeklyLimitStroops,
     );
 
     if (!limitCheck.allowed) {
@@ -314,8 +342,8 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     return { status: "blocked", reason: `Spending limit verification error: ${limitErr?.message}` };
   }
 
-  const memoText = (memo ?? `AutoPilot:${action}:${execAmount}`).slice(0, 28);
-  const execAmountStr = execAmount.toFixed(7);
+  const execAmountStr = fromBaseUnits(execStroops, STELLAR_DECIMALS);
+  const memoText = (memo ?? `AutoPilot:${action}:${formatDisplayUnits(execStroops, STELLAR_DECIMALS)}`).slice(0, 28);
   // Scheduled rules carry their own asset (there is no incoming payment to
   // infer it from); default to XLM so existing cron jobs are unaffected.
   const cronAsset: SupportedAsset = job.data.asset === "USDC" ? "USDC" : "XLM";
@@ -328,7 +356,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
           (id, "userId", "ruleId", amount, type, asset, memo, "txHash", "createdAt")
         VALUES
           (gen_random_uuid(), ${userId}::uuid, ${ruleId}::uuid,
-           ${execAmount}, ${action.toLowerCase()}, ${cronAsset}, ${memoText}, ${txHash}, NOW())
+           ${execAmountStr}::numeric, ${action.toLowerCase()}, ${cronAsset}, ${memoText}, ${txHash}, NOW())
       `;
     } catch (insertErr: any) {
       if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
@@ -343,7 +371,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       await sql`
         UPDATE "Goal"
         SET
-          "currentAmount" = "currentAmount" + ${execAmount},
+          "currentAmount" = "currentAmount" + ${execAmountStr}::numeric,
           "updatedAt" = NOW()
         WHERE "linkedRuleId" = ${ruleId}::uuid
           AND "userId" = ${userId}::uuid
@@ -355,7 +383,7 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     }
 
     if (!limitReserved) {
-      try { await recordSpend(userId, execAmount); } catch {}
+      try { await recordSpend(userId, execStroops); } catch {}
     }
     cronLog.info({ action, execAmountStr, cronAsset, txHash }, "Cron rule executed");
     return { status: "executed", txHash, amount: execAmountStr, destination };

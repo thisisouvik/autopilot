@@ -1,25 +1,249 @@
 // @ts-nocheck
 import { Redis } from "@upstash/redis";
+import IORedis from "ioredis";
 import { createChildLogger } from "./logger";
 
 const log = createChildLogger("redis");
 
-let _redis: Redis | null = null;
+export interface RedisSetOptions {
+  ex?: number;
+  px?: number;
+  nx?: boolean;
+}
 
-export function getRedis(): Redis | null {
-  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
-    // Redis not configured — return null and fall back to in-memory
-    return null;
+export interface RedisPipeline {
+  incrby(key: string, amount: number): RedisPipeline;
+  decrby(key: string, amount: number): RedisPipeline;
+  expire(key: string, seconds: number): RedisPipeline;
+  exec(): Promise<unknown[]>;
+}
+
+/**
+ * Unified Redis/Valkey adapter interface shared across TCP `ioredis`
+ * (self-hosted Valkey 8 / Redis) and REST `@upstash/redis`.
+ */
+export interface RedisClient {
+  readonly driver: "ioredis" | "upstash";
+  get<T = string>(key: string): Promise<T | null>;
+  set(key: string, value: string, opts?: RedisSetOptions): Promise<string | null>;
+  del(...keys: string[]): Promise<number>;
+  incr(key: string): Promise<number>;
+  incrby(key: string, amount: number): Promise<number>;
+  decrby(key: string, amount: number): Promise<number>;
+  expire(key: string, seconds: number): Promise<number>;
+  ping(): Promise<string>;
+  eval<T = unknown>(
+    script: string,
+    keys: string[],
+    args: Array<string | number>,
+  ): Promise<T>;
+  pipeline(): RedisPipeline;
+}
+
+/**
+ * Wrap a TCP `ioredis` client behind the unified `RedisClient` interface.
+ */
+export function createIoRedisAdapter(client: IORedis): RedisClient {
+  return {
+    driver: "ioredis",
+    async get<T = string>(key: string): Promise<T | null> {
+      const val = await client.get(key);
+      return (val === null || val === undefined ? null : val) as T | null;
+    },
+    async set(key: string, value: string, opts?: RedisSetOptions): Promise<string | null> {
+      const args: Array<string | number> = [];
+      if (opts?.px !== undefined) {
+        args.push("PX", opts.px);
+      } else if (opts?.ex !== undefined) {
+        args.push("EX", opts.ex);
+      }
+      if (opts?.nx) {
+        args.push("NX");
+      }
+      if (args.length === 0) {
+        return await client.set(key, value);
+      }
+      return await (client.set as any)(key, value, ...args);
+    },
+    async del(...keys: string[]): Promise<number> {
+      if (keys.length === 0) return 0;
+      return await client.del(...keys);
+    },
+    async incr(key: string): Promise<number> {
+      return await client.incr(key);
+    },
+    async incrby(key: string, amount: number): Promise<number> {
+      return await client.incrby(key, amount);
+    },
+    async decrby(key: string, amount: number): Promise<number> {
+      return await client.decrby(key, amount);
+    },
+    async expire(key: string, seconds: number): Promise<number> {
+      return await client.expire(key, seconds);
+    },
+    async ping(): Promise<string> {
+      return await client.ping();
+    },
+    async eval<T = unknown>(
+      script: string,
+      keys: string[],
+      args: Array<string | number>,
+    ): Promise<T> {
+      return (await client.eval(script, keys.length, ...keys, ...args)) as T;
+    },
+    pipeline(): RedisPipeline {
+      const pipe = client.pipeline();
+      const adapter: RedisPipeline = {
+        incrby(key: string, amount: number) {
+          pipe.incrby(key, amount);
+          return adapter;
+        },
+        decrby(key: string, amount: number) {
+          pipe.decrby(key, amount);
+          return adapter;
+        },
+        expire(key: string, seconds: number) {
+          pipe.expire(key, seconds);
+          return adapter;
+        },
+        async exec() {
+          const results = await pipe.exec();
+          if (!Array.isArray(results)) return [];
+          return results.map(([err, value]) => {
+            if (err) throw err;
+            return value;
+          });
+        },
+      };
+      return adapter;
+    },
+  };
+}
+
+/**
+ * Wrap an `@upstash/redis` REST client behind the unified `RedisClient` interface.
+ */
+export function createUpstashAdapter(client: Redis): RedisClient {
+  return {
+    driver: "upstash",
+    async get<T = string>(key: string): Promise<T | null> {
+      const val = await client.get<T>(key);
+      return val === undefined ? null : val;
+    },
+    async set(key: string, value: string, opts?: RedisSetOptions): Promise<string | null> {
+      if (!opts) {
+        return (await client.set(key, value)) as string | null;
+      }
+      return (await client.set(key, value, opts as any)) as string | null;
+    },
+    async del(...keys: string[]): Promise<number> {
+      if (keys.length === 0) return 0;
+      return await client.del(...keys);
+    },
+    async incr(key: string): Promise<number> {
+      return await client.incr(key);
+    },
+    async incrby(key: string, amount: number): Promise<number> {
+      return await client.incrby(key, amount);
+    },
+    async decrby(key: string, amount: number): Promise<number> {
+      return await client.decrby(key, amount);
+    },
+    async expire(key: string, seconds: number): Promise<number> {
+      return await client.expire(key, seconds);
+    },
+    async ping(): Promise<string> {
+      return await client.ping();
+    },
+    async eval<T = unknown>(
+      script: string,
+      keys: string[],
+      args: Array<string | number>,
+    ): Promise<T> {
+      return (await client.eval(script, keys, args)) as T;
+    },
+    pipeline(): RedisPipeline {
+      const pipe = client.pipeline();
+      const adapter: RedisPipeline = {
+        incrby(key: string, amount: number) {
+          pipe.incrby(key, amount);
+          return adapter;
+        },
+        decrby(key: string, amount: number) {
+          pipe.decrby(key, amount);
+          return adapter;
+        },
+        expire(key: string, seconds: number) {
+          pipe.expire(key, seconds);
+          return adapter;
+        },
+        async exec() {
+          return await pipe.exec();
+        },
+      };
+      return adapter;
+    },
+  };
+}
+
+let _client: RedisClient | null = null;
+let _ioredis: IORedis | null = null;
+
+/**
+ * Return the unified Redis/Valkey client:
+ *   1. Prioritize TCP `REDIS_URL` via `ioredis` (self-hosted Valkey 8 / Redis).
+ *   2. Automatically fall back to `@upstash/redis` when REST env vars are provided.
+ *   3. Return `null` if neither is configured (graceful local/test fallback).
+ */
+export function getRedis(): RedisClient | null {
+  if (_client) return _client;
+
+  if (process.env.REDIS_URL) {
+    const url = process.env.REDIS_URL;
+    _ioredis = new IORedis(url, {
+      tls: url.startsWith("rediss://") ? {} : undefined,
+      maxRetriesPerRequest: 2,
+      enableReadyCheck: false,
+      connectTimeout: 5_000,
+    });
+    _ioredis.on("error", (err) => {
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Valkey/ioredis client error",
+      );
+    });
+    _client = createIoRedisAdapter(_ioredis);
+    log.info({ driver: "ioredis" }, "Initialized TCP Valkey/Redis client");
+    return _client;
   }
 
-  if (!_redis) {
-    _redis = new Redis({
+  if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+    const restClient = new Redis({
       url: process.env.UPSTASH_REDIS_REST_URL,
       token: process.env.UPSTASH_REDIS_REST_TOKEN,
     });
+    _client = createUpstashAdapter(restClient);
+    log.info({ driver: "upstash" }, "Initialized Upstash REST Redis fallback client");
+    return _client;
   }
 
-  return _redis;
+  return null;
+}
+
+/**
+ * Reset cached client instances (useful for tests or graceful shutdown).
+ */
+export async function closeRedis(): Promise<void> {
+  const io = _ioredis;
+  _ioredis = null;
+  _client = null;
+  if (io) {
+    try {
+      await io.quit();
+    } catch {
+      io.disconnect();
+    }
+  }
 }
 
 /**
@@ -145,4 +369,3 @@ export async function cacheDel(key: string): Promise<void> {
     log.warn({ key, err: err instanceof Error ? err.message : String(err) }, "Redis cacheDel failed");
   }
 }
-

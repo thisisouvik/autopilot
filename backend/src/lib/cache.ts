@@ -25,3 +25,14 @@ export async function safeCacheSet(
   }
   await redisLib.cacheSet(key, value, ttlSecs);
 }
+
+/**
+ * Safely delete a key from Valkey/Redis.
+ * Guards against partial module mocks in unit tests.
+ */
+export async function safeCacheDel(key: string): Promise<void> {
+  if (typeof redisLib.cacheDel !== "function") {
+    return;
+  }
+  await redisLib.cacheDel(key);
+}

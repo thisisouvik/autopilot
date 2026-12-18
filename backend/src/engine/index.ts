@@ -15,9 +15,21 @@ import { startWorkers } from "./processor";
 import { startHorizonStreams } from "./horizonStream";
 import { startScheduler } from "./scheduler";
 import { startSorobanEventListener } from "./sorobanEvents";
+import { PAYMENT_QUEUE_NAME, CRON_QUEUE_NAME } from "./queue";
 import { createChildLogger } from "../lib/logger";
 
 const log = createChildLogger("engine");
+
+let engineRunning = false;
+let activeQueues: string[] = [];
+
+export function isEngineRunning(): boolean {
+  return engineRunning;
+}
+
+export function getActiveQueues(): string[] {
+  return [...activeQueues];
+}
 
 export async function startEngine() {
   const hasRedis = !!process.env.REDIS_URL;
@@ -29,11 +41,13 @@ export async function startEngine() {
   }
 
   const cleanupFns: Array<() => void | Promise<void>> = [];
+  activeQueues = [];
 
   // ── Start BullMQ workers (requires Redis)
   if (hasRedis) {
     try {
       const { paymentWorker, cronWorker } = startWorkers();
+      activeQueues = [PAYMENT_QUEUE_NAME, CRON_QUEUE_NAME];
       cleanupFns.push(async () => {
         await paymentWorker.close();
         await cronWorker.close();
@@ -69,11 +83,14 @@ export async function startEngine() {
     }
   }
 
+  engineRunning = true;
   log.info({ mode: hasRedis ? "full" : "no-redis" }, "AutoPilot engine running");
 
   // Return cleanup function for graceful shutdown
   return async () => {
     log.info("Shutting down engine");
+    engineRunning = false;
+    activeQueues = [];
     for (const fn of cleanupFns.reverse()) {
       try { await fn(); } catch {}
     }

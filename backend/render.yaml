@@ -13,7 +13,7 @@ services:
     plan: free
 
     # Health check — Render will restart the service if this fails
-    healthCheckPath: /health
+    healthCheckPath: /health/live
 
     # Auto-deploy from main branch
     branch: main

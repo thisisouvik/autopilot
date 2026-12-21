@@ -1,3 +1,4 @@
+import { errorMessage } from "./errors";
 import { createChildLogger } from "./logger";
 
 const log = createChildLogger("circuitBreaker");
@@ -5,13 +6,13 @@ const log = createChildLogger("circuitBreaker");
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
 export interface CircuitBreakerOptions {
-  name: string;
-  failureThreshold?: number;
-  resetTimeoutMs?: number;
-  maxRetries?: number;
-  baseDelayMs?: number;
-  maxDelayMs?: number;
-  isTransientError?: (error: unknown) => boolean;
+  readonly name: string;
+  readonly failureThreshold?: number;
+  readonly resetTimeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly isTransientError?: (error: unknown) => boolean;
 }
 
 export class CircuitOpenError extends Error {
@@ -160,7 +161,7 @@ export class CircuitBreaker {
           service: this.name,
           consecutiveFailures: this.consecutiveFailures,
           resetTimeoutMs: this.resetTimeoutMs,
-          err: error instanceof Error ? error.message : String(error),
+          err: errorMessage(error),
         },
         "Circuit breaker opened due to upstream errors",
       );

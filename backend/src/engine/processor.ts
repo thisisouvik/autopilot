@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 /**
  * BullMQ Payment Event Processor
  *
@@ -30,7 +31,7 @@ import {
   toBaseUnits,
 } from "../lib/money";
 import { checkSpendingLimit, recordSpend, rollbackSpend } from "./limitGuard";
-import { PAYMENT_QUEUE_NAME, PaymentJobData, CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
+import { PAYMENT_QUEUE_NAME, type PaymentJobData, type CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
 
 const log = createChildLogger("processor");
 
@@ -150,8 +151,8 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       execStroops = rule.isPercentage
         ? percentageOf(paymentStroops, ruleAmountRaw)
         : toBaseUnits(ruleAmountRaw, STELLAR_DECIMALS);
-    } catch (amountErr: any) {
-      console.warn(`[Processor] ⚠ Invalid rule amount "${ruleAmountRaw}" for rule ${rule.id}:`, amountErr?.message);
+    } catch (amountErr) {
+      console.warn(`[Processor] ⚠ Invalid rule amount "${ruleAmountRaw}" for rule ${rule.id}:`, errorMessage(amountErr));
       continue;
     }
 
@@ -211,10 +212,10 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         continue;
       }
       limitReserved = limitCheck.reserved ?? false;
-    } catch (limitErr: any) {
-      ruleLog.error({ err: limitErr?.message }, "Spending limit check error (failing closed)");
+    } catch (limitErr) {
+      ruleLog.error({ err: errorMessage(limitErr) }, "Spending limit check error (failing closed)");
       recordRuleExecution("blocked", assetCode);
-      results.push({ ruleId: rule.id, status: "blocked", reason: `Spending limit verification failed: ${limitErr?.message}` });
+      results.push({ ruleId: rule.id, status: "blocked", reason: `Spending limit verification failed: ${errorMessage(limitErr)}` });
       continue;
     }
 
@@ -233,8 +234,8 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
             (gen_random_uuid(), ${userId}::uuid, ${rule.id}::uuid,
              ${execAmountStr}::numeric, ${action}, ${assetCode}, ${memo}, ${txHash}, NOW())
         `;
-      } catch (insertErr: any) {
-        if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
+      } catch (insertErr) {
+        if (isDuplicateTransaction(insertErr)) {
           ruleLog.info({ txHash }, "Duplicate txHash detected — skipping");
           recordRuleExecution("skipped", assetCode);
           continue;
@@ -256,8 +257,8 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
             AND asset = ${assetCode}
             AND "currentAmount" < "targetAmount"
         `;
-      } catch (goalErr: any) {
-        ruleLog.warn({ err: goalErr?.message }, "Could not update goal for rule");
+      } catch (goalErr) {
+        ruleLog.warn({ err: errorMessage(goalErr) }, "Could not update goal for rule");
       }
 
       // If spend was not pre-reserved via checkSpendingLimit, record now
@@ -269,16 +270,16 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
       recordRuleExecution("executed", assetCode);
       results.push({ ruleId: rule.id, status: "executed", txHash, amount: execAmountStr, asset: assetCode, destination });
 
-    } catch (txErr: any) {
+    } catch (txErr) {
       // Transaction failed — roll back reserved spend in Redis
       if (limitReserved) {
         await rollbackSpend(userId, execStroops).catch((rbErr) =>
-          ruleLog.error({ err: rbErr?.message }, "Failed to rollback spend for rule")
+          ruleLog.error({ err: errorMessage(rbErr) }, "Failed to rollback spend for rule")
         );
       }
-      ruleLog.error({ err: txErr?.message ?? txErr }, "Rule transaction failed");
+      ruleLog.error({ err: errorMessage(txErr) }, "Rule transaction failed");
       recordRuleExecution("failed", assetCode);
-      results.push({ ruleId: rule.id, status: "failed", error: txErr?.message });
+      results.push({ ruleId: rule.id, status: "failed", error: errorMessage(txErr) });
     }
   }
 
@@ -369,10 +370,10 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
       return { status: "blocked", reason: limitCheck.reason };
     }
     limitReserved = limitCheck.reserved ?? false;
-  } catch (limitErr: any) {
-    cronLog.error({ err: limitErr?.message }, "Cron rule blocked due to limit verification error (failing closed)");
+  } catch (limitErr) {
+    cronLog.error({ err: errorMessage(limitErr) }, "Cron rule blocked due to limit verification error (failing closed)");
     recordRuleExecution("blocked", cronAsset);
-    return { status: "blocked", reason: `Spending limit verification error: ${limitErr?.message}` };
+    return { status: "blocked", reason: `Spending limit verification error: ${errorMessage(limitErr)}` };
   }
 
   const execAmountStr = fromBaseUnits(execStroops, STELLAR_DECIMALS);
@@ -388,8 +389,8 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
           (gen_random_uuid(), ${userId}::uuid, ${ruleId}::uuid,
            ${execAmountStr}::numeric, ${action.toLowerCase()}, ${cronAsset}, ${memoText}, ${txHash}, NOW())
       `;
-    } catch (insertErr: any) {
-      if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('AutomatedTransaction_txHash_key'))) {
+    } catch (insertErr) {
+      if (isDuplicateTransaction(insertErr)) {
         cronLog.info({ txHash }, "Duplicate cron txHash detected — skipping");
         recordRuleExecution("skipped", cronAsset);
         return { status: "skipped", reason: "duplicate_txHash" };
@@ -409,8 +410,8 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
           AND asset = ${cronAsset}
           AND "currentAmount" < "targetAmount"
       `;
-    } catch (goalErr: any) {
-      cronLog.warn({ err: goalErr?.message }, "Could not update goal for cron rule");
+    } catch (goalErr) {
+      cronLog.warn({ err: errorMessage(goalErr) }, "Could not update goal for cron rule");
     }
 
     if (!limitReserved) {
@@ -419,13 +420,13 @@ export async function processCronJob(job: Job<CronJobData>): Promise<ProcessCron
     cronLog.info({ action, execAmountStr, cronAsset, txHash }, "Cron rule executed");
     recordRuleExecution("executed", cronAsset);
     return { status: "executed", txHash, amount: execAmountStr, destination };
-  } catch (err: any) {
+  } catch (err) {
     if (limitReserved) {
       await rollbackSpend(userId, execStroops).catch((rbErr) =>
-        cronLog.error({ err: rbErr?.message }, "Failed to rollback spend for cron rule")
+        cronLog.error({ err: errorMessage(rbErr) }, "Failed to rollback spend for cron rule")
       );
     }
-    cronLog.error({ err: err?.message }, "Cron transaction failed");
+    cronLog.error({ err: errorMessage(err) }, "Cron transaction failed");
     recordRuleExecution("failed", cronAsset);
     throw err;
   }
@@ -462,4 +463,9 @@ export function startWorkers() {
   log.info("BullMQ workers started (payment + cron)");
 
   return { paymentWorker, cronWorker };
+}
+
+function isDuplicateTransaction(error: unknown): boolean {
+  return (typeof error === "object" && error !== null && "code" in error && error.code === "23505")
+    || errorMessage(error).includes("AutomatedTransaction_txHash_key");
 }

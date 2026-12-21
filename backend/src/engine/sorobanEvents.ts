@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 /**
  * Soroban RPC Contract Event Ingest & Indexer
  *
@@ -215,10 +216,10 @@ export async function pollSorobanEventsOnce(
           limit: 100,
         }),
       );
-    } catch (err: any) {
+    } catch (err) {
       recordRpcError("soroban_rpc");
       log.warn(
-        { startLedger, chunkSize: chunk.length, err: err?.message },
+        { startLedger, chunkSize: chunk.length, err: errorMessage(err) },
         "Failed to getEvents from Soroban RPC"
       );
       continue;
@@ -280,8 +281,8 @@ export async function pollSorobanEventsOnce(
             (gen_random_uuid(), ${vault.userId}::uuid, ${amountStr}, ${parsed.type}, ${asset}, ${memoText}, ${parsed.txHash}, NOW())
           ON CONFLICT ("txHash") DO NOTHING
         `;
-      } catch (insertErr: any) {
-        vaultEventLog.warn({ err: insertErr?.message }, "Failed to insert AutomatedTransaction for Soroban event");
+      } catch (insertErr) {
+        vaultEventLog.warn({ err: errorMessage(insertErr) }, "Failed to insert AutomatedTransaction for Soroban event");
       }
     }
 
@@ -298,8 +299,8 @@ export async function pollSorobanEventsOnce(
         WHERE id = ${vault.id}::uuid
       `;
       vaultEventLog.info({ xlm: balance.xlm, usdc: balance.usdc, asset }, "Reconciled Soroban vault balance");
-    } catch (balErr: any) {
-      vaultEventLog.warn({ err: balErr?.message }, "Failed to reconcile Soroban vault balance");
+    } catch (balErr) {
+      vaultEventLog.warn({ err: errorMessage(balErr) }, "Failed to reconcile Soroban vault balance");
     }
 
     processedCount++;
@@ -347,7 +348,7 @@ export async function startSorobanEventListener(): Promise<() => void> {
         WHERE "publicKey" LIKE 'C%'
       `;
 
-      const contractIds: string[] = contractVaults.map((v: any) => v.publicKey);
+      const contractIds: string[] = contractVaults.map((v) => v.publicKey);
       if (VAULT_CONTRACT_ID && !contractIds.includes(VAULT_CONTRACT_ID)) {
         contractIds.push(VAULT_CONTRACT_ID);
       }
@@ -359,8 +360,8 @@ export async function startSorobanEventListener(): Promise<() => void> {
           await saveSorobanLedger("global", currentLedger).catch(() => {});
         }
       }
-    } catch (err: any) {
-      log.error({ err: err?.message }, "Soroban event poller error");
+    } catch (err) {
+      log.error({ err: errorMessage(err) }, "Soroban event poller error");
     } finally {
       scheduleNextPoll();
     }

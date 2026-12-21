@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { randomUUID } from "node:crypto";
 import IORedis from "ioredis";
 import { createChildLogger } from "../lib/logger";
@@ -52,11 +53,11 @@ export interface LeaderLockClient {
 }
 
 export interface LeaderLockOptions {
-  key?: string;
-  instanceId?: string;
-  ttlMs?: number;
-  renewIntervalMs?: number;
-  retryIntervalMs?: number;
+  readonly key?: string;
+  readonly instanceId?: string;
+  readonly ttlMs?: number;
+  readonly renewIntervalMs?: number;
+  readonly retryIntervalMs?: number;
 }
 
 export interface LeaderLockCallbacks {
@@ -82,7 +83,7 @@ export function createRedisLeaderClient(
 
   client.on("error", (err: unknown) => {
     log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
+      { err: errorMessage(err) },
       "Leader lock Redis client error",
     );
   });
@@ -147,7 +148,7 @@ export class LeaderLock {
       return acquired;
     } catch (err) {
       log.warn(
-        { key: this.key, err: err instanceof Error ? err.message : String(err) },
+        { key: this.key, err: errorMessage(err) },
         "Failed to acquire leader lock",
       );
       return false;
@@ -178,7 +179,7 @@ export class LeaderLock {
       return renewed;
     } catch (err) {
       log.warn(
-        { key: this.key, err: err instanceof Error ? err.message : String(err) },
+        { key: this.key, err: errorMessage(err) },
         "Failed to renew leader lock",
       );
       this.leading = false;
@@ -208,7 +209,7 @@ export class LeaderLock {
       return Number(result) === 1;
     } catch (err) {
       log.warn(
-        { key: this.key, err: err instanceof Error ? err.message : String(err) },
+        { key: this.key, err: errorMessage(err) },
         "Failed to release leader lock",
       );
       return false;
@@ -306,7 +307,7 @@ export class LeaderLock {
           await this.callbacks.onLost();
         } catch (err) {
           log.warn(
-            { err: err instanceof Error ? err.message : String(err) },
+            { err: errorMessage(err) },
             "Error in leader onLost cleanup",
           );
         }

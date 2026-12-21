@@ -1,4 +1,4 @@
-// @ts-nocheck
+import { errorMessage } from "../lib/errors";
 /**
  * Cron-based Rule Scheduler
  *
@@ -14,9 +14,9 @@
  * Re-syncs every 5 minutes to pick up newly created / paused cron rules.
  */
 
-import cron, { ScheduledTask } from "node-cron";
+import cron, { type ScheduledTask } from "node-cron";
 import { getDb } from "../lib/db";
-import { getCronQueue, CronJobData } from "./queue";
+import { getCronQueue, type CronJobData } from "./queue";
 import { normalizeRuleAsset } from "../lib/ruleAsset";
 import { readConfiguredLimit } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
@@ -151,8 +151,8 @@ async function syncCronSchedules() {
         log.info({ ruleId }, "Stopped cron for inactive rule");
       }
     }
-  } catch (err: any) {
-    log.error({ err: err?.message }, "syncCronSchedules error");
+  } catch (err) {
+    log.error({ err: errorMessage(err) }, "syncCronSchedules error");
   }
 }
 

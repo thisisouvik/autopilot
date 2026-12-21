@@ -1,4 +1,4 @@
-// @ts-nocheck
+import { errorMessage } from "../lib/errors";
 /**
  * Engine Bootstrap
  *
@@ -59,8 +59,8 @@ export async function startEngine() {
         await paymentWorker.close();
         await cronWorker.close();
       });
-    } catch (err: any) {
-      log.error({ err: err?.message ?? err }, "Failed to start workers");
+    } catch (err) {
+      log.error({ err: errorMessage(err) }, "Failed to start workers");
     }
   }
 
@@ -72,16 +72,16 @@ export async function startEngine() {
     try {
       const stopStreams = await startHorizonStreams();
       started.push(stopStreams);
-    } catch (err: any) {
-      log.error({ err: err?.message ?? err }, "Failed to start Horizon streams");
+    } catch (err) {
+      log.error({ err: errorMessage(err) }, "Failed to start Horizon streams");
     }
 
     // Start Soroban contract event poller
     try {
       const stopSoroban = await startSorobanEventListener();
       started.push(stopSoroban);
-    } catch (err: any) {
-      log.error({ err: err?.message ?? err }, "Failed to start Soroban event poller");
+    } catch (err) {
+      log.error({ err: errorMessage(err) }, "Failed to start Soroban event poller");
     }
 
     // Start cron scheduler (requires Redis for queuing)
@@ -89,8 +89,8 @@ export async function startEngine() {
       try {
         const stopScheduler = await startScheduler();
         started.push(stopScheduler);
-      } catch (err: any) {
-        log.error({ err: err?.message ?? err }, "Failed to start scheduler");
+      } catch (err) {
+        log.error({ err: errorMessage(err) }, "Failed to start scheduler");
       }
     }
 

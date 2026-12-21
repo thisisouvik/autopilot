@@ -1,4 +1,5 @@
-// @ts-nocheck
+import { errorMessage } from "../lib/errors";
+import { isHorizonPayment } from "../types/stellar";
 /**
  * Horizon Global Payment Stream Listener
  *
@@ -16,7 +17,7 @@
 
 import { getHorizon } from "../stellar/horizon";
 import { saveHorizonCursor, getHorizonCursor } from "../lib/redis";
-import { getPaymentQueue, PaymentJobData } from "./queue";
+import { getPaymentQueue, type PaymentJobData } from "./queue";
 import { processPaymentDirect } from "./processor";
 import { getDb } from "../lib/db";
 import { createChildLogger } from "../lib/logger";
@@ -90,10 +91,10 @@ async function persistGlobalCursor(token: string | undefined, force = false): Pr
  * Returns `true` if the record matched a monitored wallet and was processed.
  */
 export async function handleIncomingPaymentRecord(
-  record: any,
+  record: unknown,
   wallets: Map<string, string> = monitoredWallets,
 ): Promise<boolean> {
-  if (!record || record.type !== "payment") {
+  if (!isHorizonPayment(record)) {
     return false;
   }
 
@@ -102,7 +103,7 @@ export async function handleIncomingPaymentRecord(
     return false;
   }
 
-  const publicKey = record.to as string;
+  const publicKey = record.to;
   const asset =
     record.asset_type === "native"
       ? "XLM"
@@ -132,8 +133,8 @@ export async function handleIncomingPaymentRecord(
   try {
     const result = await processPaymentDirect(jobData);
     msgLog.info({ result }, "Direct payment processing completed");
-  } catch (directErr: any) {
-    msgLog.error({ err: directErr?.message }, "Direct payment processing failed");
+  } catch (directErr) {
+    msgLog.error({ err: errorMessage(directErr) }, "Direct payment processing failed");
   }
 
   // ─── SECONDARY: Also enqueue to BullMQ for retry reliability (deduped by jobId) ───
@@ -143,9 +144,9 @@ export async function handleIncomingPaymentRecord(
       jobData,
       { jobId: record.id },
     );
-  } catch (queueErr: any) {
+  } catch (queueErr) {
     // Expected when Redis is unavailable — direct path already executed above
-    msgLog.warn({ err: queueErr?.message }, "BullMQ queue unavailable (Redis not connected)");
+    msgLog.warn({ err: errorMessage(queueErr) }, "BullMQ queue unavailable (Redis not connected)");
   }
 
   return true;
@@ -171,7 +172,7 @@ export async function catchUpFromCursor(): Promise<number> {
         .limit(CATCH_UP_PAGE_LIMIT)
         .call();
 
-      const records: any[] = page?.records ?? [];
+      const records = page?.records ?? [];
       if (records.length === 0) break;
 
       for (const record of records) {
@@ -190,9 +191,9 @@ export async function catchUpFromCursor(): Promise<number> {
     if (currentCursor) {
       await persistGlobalCursor(currentCursor, true);
     }
-  } catch (err: any) {
+  } catch (err) {
     recordRpcError("horizon");
-    log.warn({ err: err?.message ?? String(err) }, "Horizon catch-up poll failed");
+    log.warn({ err: errorMessage(err) }, "Horizon catch-up poll failed");
   } finally {
     isCatchingUp = false;
   }
@@ -244,7 +245,7 @@ async function openGlobalStream(): Promise<void> {
       .payments()
       .cursor(currentCursor)
       .stream({
-        onmessage: async (record: any) => {
+        onmessage: async (record) => {
           reconnectDelayMs = 1_000;
           const matched = await handleIncomingPaymentRecord(record);
           if (!matched && record?.paging_token) {
@@ -253,7 +254,7 @@ async function openGlobalStream(): Promise<void> {
         },
         onerror: (err: any) => {
           if (isShuttingDown) return;
-          const msg = err?.message ?? String(err);
+          const msg = errorMessage(err);
           recordRpcError("horizon");
           log.error({ err: msg }, "Global Horizon stream error");
           closeGlobalStream();
@@ -262,9 +263,9 @@ async function openGlobalStream(): Promise<void> {
       });
 
     globalStreamClose = closeFn as unknown as () => void;
-  } catch (err: any) {
+  } catch (err) {
     recordRpcError("horizon");
-    log.error({ err: err?.message ?? String(err) }, "Failed to open global Horizon stream");
+    log.error({ err: errorMessage(err) }, "Failed to open global Horizon stream");
     scheduleGlobalReconnect();
   }
 }
@@ -289,8 +290,8 @@ export async function syncMonitoredWallets(): Promise<number> {
     setMonitoredWallets(next);
     log.info({ monitoredWallets: monitoredWallets.size }, "Synced monitored Horizon wallets");
     return monitoredWallets.size;
-  } catch (err: any) {
-    log.error({ err: err?.message }, "syncMonitoredWallets error");
+  } catch (err) {
+    log.error({ err: errorMessage(err) }, "syncMonitoredWallets error");
     return monitoredWallets.size;
   }
 }

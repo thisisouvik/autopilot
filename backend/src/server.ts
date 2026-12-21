@@ -1,5 +1,7 @@
-// @ts-nocheck
+import { errorMessage } from "./lib/errors";
 import "dotenv/config";
+import { populateUserFromSession, resolveRateLimitKey, resolveTierMax } from "./lib/rateLimit";
+import { getIoredisClient } from "./lib/redis";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import jwt from "@fastify/jwt";
@@ -84,15 +86,7 @@ server.register(rateLimit, {
 registerSecurityHeaders(server);
 registerHttpMetricsHooks(server);
 
-// Decorate request with user (from JWT)
-declare module "@fastify/jwt" {
-  interface FastifyJWT {
-    user: {
-      id: string;
-      publicKey: string;
-    };
-  }
-}
+
 
 // Register routes
 server.register(authRoutes, { prefix: "/api/auth" });
@@ -181,7 +175,7 @@ const start = async () => {
         process.exit(0);
       } catch (err) {
         server.log.error(
-          { module: "server", signal, err: err instanceof Error ? err.message : String(err) },
+          { module: "server", signal, err: errorMessage(err) },
           "Error during graceful shutdown",
         );
         process.exit(1);

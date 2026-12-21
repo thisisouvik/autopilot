@@ -1,3 +1,4 @@
+import { errorMessage } from "./lib/errors";
 import "dotenv/config";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,7 +52,7 @@ if (isDirectExecution) {
           .then(() => process.exit(0))
           .catch((err) => {
             log.error(
-              { err: err instanceof Error ? err.message : String(err) },
+              { err: errorMessage(err) },
               "Worker shutdown failed",
             );
             process.exit(1);
@@ -63,7 +64,7 @@ if (isDirectExecution) {
     })
     .catch((err) => {
       log.error(
-        { err: err instanceof Error ? err.message : String(err) },
+        { err: errorMessage(err) },
         "Failed to start AutoPilot worker",
       );
       process.exit(1);

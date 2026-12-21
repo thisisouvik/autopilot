@@ -1,3 +1,4 @@
+import { errorMessage } from "../lib/errors";
 import { createChildLogger } from "../lib/logger";
 import { getRedis } from "../lib/redis";
 
@@ -9,10 +10,10 @@ export const WORKER_HEARTBEAT_TTL_SECONDS = 45;
 export const WORKER_HEARTBEAT_STALE_MS = 45_000;
 
 export interface WorkerHeartbeat {
-  timestamp: string;
-  leader: boolean;
-  activeQueues: string[];
-  monitoredWallets: number;
+  readonly timestamp: string;
+  readonly leader: boolean;
+  readonly activeQueues: string[];
+  readonly monitoredWallets: number;
 }
 
 export interface HeartbeatDependencies {
@@ -49,7 +50,7 @@ export async function writeWorkerHeartbeat(payload: WorkerHeartbeat): Promise<bo
     return true;
   } catch (err) {
     log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
+      { err: errorMessage(err) },
       "Failed to write worker heartbeat",
     );
     return false;
@@ -69,7 +70,7 @@ export async function clearWorkerHeartbeat(): Promise<void> {
     await redis.del(WORKER_HEARTBEAT_KEY);
   } catch (err) {
     log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
+      { err: errorMessage(err) },
       "Failed to clear worker heartbeat",
     );
   }

@@ -55,6 +55,7 @@
 - [Security](#-security)
 - [License](#-license)
 - [Contributors](#-contributors)
+- [Documentation](#documentation)
 
 ---
 
@@ -90,19 +91,44 @@ A freelancer gets paid sporadically in XLM on Stellar. Instead of manually movin
 
 ## 🏗️ Architecture
 
+### System Overview
+
 ```mermaid
 flowchart LR
-    UI[Next.js Frontend] <-->|REST API / JWT| API[Fastify Backend]
+    UI["Next.js Frontend"] <-->|REST API / JWT| API["Fastify Backend"]
 
-    subgraph AutoPilot Backend
-    API <--> AI[Groq AI Engine]
-    API <--> DB[(PostgreSQL)]
-    DB --> Engine[Rule Engine / Horizon Stream]
+    subgraph Backend ["AutoPilot Backend"]
+        API <--> AI["Groq AI Engine"]
+        API <--> DB[("PostgreSQL")]
+        DB --> Engine["Rule Engine / Horizon Stream"]
     end
 
-    Engine <-->|Stellar SDK| Horizon[Stellar Horizon API]
-    Horizon <--> Blockchain[(Stellar Testnet)]
+    Engine <-->|Stellar SDK| Horizon["Stellar Horizon API"]
+    Horizon <--> Blockchain[("Stellar Testnet")]
 ```
+
+### Dual-Path Streaming Architecture
+
+AutoPilot uses a dual-path streaming architecture to guarantee real-time financial automation without sacrificing reliability.
+
+```mermaid
+flowchart TD
+    User(["User / Varial Wallet"]) -->|Signs Txs| Frontend["Next.js App"]
+    Frontend -->|REST API| Backend["Fastify Backend"]
+    Backend -->|Postgres| DB[("Neon Postgres")]
+    
+    subgraph Engine ["Engine"]
+        Horizon["Stellar Horizon"] -->|SSE Stream| StreamWorker["HorizonStream"]
+        StreamWorker -->|1. Direct Path| Processor["Rule Processor"]
+        StreamWorker -->|2. Fallback Path| Redis[("Redis / BullMQ")]
+        Redis -->|Queue| Processor
+    end
+    
+    Processor -->|RPC / Submit Tx| Soroban["Soroban AutopilotVault"]
+    Soroban -->|Escrow / Limit check| Stellar["Stellar Network"]
+```
+
+*For a detailed breakdown, please refer to the [Architecture Documentation](docs/ARCHITECTURE.md).*
 
 ### User Flow
 
@@ -130,7 +156,7 @@ sequenceDiagram
 
 | Category | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Frontend** | Next.js 14, Tailwind CSS, TypeScript | Fast, responsive UI with Freighter wallet integration |
+| **Frontend** | Next.js 14, Tailwind CSS, TypeScript | Fast, responsive UI with Varial wallet integration |
 | **Backend** | Fastify, Node.js, TypeScript | High-performance API + background rule engine |
 | **Database** | PostgreSQL (Neon) | Stores users, encrypted vault keys, rules, goals |
 | **Blockchain** | Stellar SDK, Horizon API | Account creation, payments, trustlines on Stellar |
@@ -167,7 +193,7 @@ AutoPilot leverages Stellar's native capabilities **and** a Soroban smart contra
 
 ### 1. Onboarding Screen
 ![Onboarding](assets/screenshots/onboarding.png)
-*A seamless Web3 onboarding experience — connect your Freighter wallet to get started.*
+*A seamless Web3 onboarding experience — connect your Varial wallet to get started.*
 
 ### 2. Main Dashboard
 ![Home](assets/screenshots/home.png)
@@ -218,7 +244,7 @@ AutoPilot leverages Stellar's native capabilities **and** a Soroban smart contra
 | Node.js | >= 18 |
 | npm | >= 9 |
 | Rust | stable |
-| [Freighter Wallet](https://www.freighter.app/) | Browser extension (Testnet mode) |
+| [Varial Wallet](https://www.varialwallet.com/) | Browser extension (Testnet mode) |
 
 ### 1. Clone
 
@@ -427,3 +453,35 @@ Thanks to everyone who has contributed to AutoPilot! 🌟
     <img src="https://img.shields.io/github/stars/thisisouvik/autopilot?style=social" alt="Star on GitHub" />
   </a>
 </div>
+
+
+## Architecture
+
+AutoPilot uses a dual-path streaming architecture to guarantee real-time financial automation without sacrificing reliability.
+
+```mermaid
+flowchart TD
+    User(["User / Varial Wallet"]) -->|Signs Txs| Frontend["Next.js App"]
+    Frontend -->|REST API| Backend["Fastify Backend"]
+    Backend -->|Postgres| DB[("Neon Postgres")]
+    
+    subgraph Engine ["Engine"]
+        Horizon["Stellar Horizon"] -->|SSE Stream| StreamWorker["HorizonStream"]
+        StreamWorker -->|1. Direct Path| Processor["Rule Processor"]
+        StreamWorker -->|2. Fallback Path| Redis[("Redis / BullMQ")]
+        Redis -->|Queue| Processor
+    end
+    
+    Processor -->|RPC / Submit Tx| Soroban["Soroban AutopilotVault"]
+    Soroban -->|Escrow / Limit check| Stellar["Stellar Network"]
+```
+
+*For a detailed breakdown, please refer to the [Architecture Documentation](docs/ARCHITECTURE.md).*
+
+## Documentation
+
+- [Local Development Setup](docs/LOCAL_SETUP.md)
+- [REST API Reference](docs/API.md)
+- [Supported Rule Patterns](docs/RULES.md)
+- [Architecture Deep-Dive](docs/ARCHITECTURE.md)
+

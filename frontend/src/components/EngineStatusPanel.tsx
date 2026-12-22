@@ -2,9 +2,10 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { explorerUrl } from "@/lib/network";
 import {
-  Zap, RefreshCw, CheckCircle2, XCircle,
-  ArrowUpRight, Activity, Cpu, ExternalLink,
+  Zap, RefreshCw, CheckCircle2, 
+   Activity, Cpu, ExternalLink,
 } from "lucide-react";
 
 interface EngineStatus {
@@ -23,7 +24,7 @@ interface EngineStatus {
 
 function TxRow({ tx }: { tx: EngineStatus["recentTransactions"][number] }) {
   const stellarExpertUrl = tx.txHash
-    ? `https://stellar.expert/explorer/testnet/tx/${tx.txHash}`
+    ? explorerUrl("tx", tx.txHash)
     : null;
 
   return (
@@ -67,37 +68,65 @@ export default function EngineStatusPanel() {
   const [triggering, setTriggering] = useState(false);
   const [lastTrigger, setLastTrigger] = useState<{ count: number; ts: string } | null>(null);
 
-  const fetchStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (): Promise<EngineStatus | null> => {
     try {
-      const res = await fetch("/api/autopilot/status");
+      const res = await fetch("/api/autopilot/status", {
+        credentials: "include",
+      });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as Partial<EngineStatus>;
         // Guard: ensure recentTransactions is always an array
-        setStatus({
-          ...data,
-          recentTransactions: Array.isArray(data.recentTransactions) ? data.recentTransactions : [],
-        });
+        return {
+          enginePublicKey: data.enginePublicKey ?? "",
+          engineBalance: data.engineBalance ?? "N/A",
+          activeRules: data.activeRules ?? 0,
+          recentTransactions: Array.isArray(data.recentTransactions)
+            ? data.recentTransactions
+            : [],
+        };
       }
     } catch {}
-    setLoading(false);
+    return null;
   }, []);
 
+  const fetchStatus = useCallback(async () => {
+    const data = await loadStatus();
+    if (data) setStatus(data);
+    setLoading(false);
+  }, [loadStatus]);
+
   useEffect(() => {
-    fetchStatus();
-    const id = setInterval(fetchStatus, 30_000);
-    return () => clearInterval(id);
-  }, [fetchStatus]);
+    let active = true;
+    const sync = () => {
+      void loadStatus().then((data) => {
+        if (!active) return;
+        if (data) setStatus(data);
+        setLoading(false);
+      });
+    };
+    sync();
+    const id = setInterval(sync, 30_000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [loadStatus]);
 
   const triggerNow = async () => {
     setTriggering(true);
     try {
-      const res = await fetch("/api/autopilot/monitor", { method: "POST" });
-      const data = await res.json();
-      setLastTrigger({
-        count: data.processed ?? 0,
-        ts: new Date().toLocaleTimeString(),
+      const res = await fetch("/api/autopilot/monitor", {
+        method: "POST",
+        credentials: "include",
       });
-      await fetchStatus();
+      if (res.ok) {
+        const data = await res.json();
+        setLastTrigger({
+          count: data.processed ?? 0,
+          ts: new Date().toLocaleTimeString(),
+        });
+        await fetchStatus();
+      }
     } catch {}
     setTriggering(false);
   };
@@ -206,7 +235,7 @@ export default function EngineStatusPanel() {
             Engine: {status.enginePublicKey.slice(0, 8)}…{status.enginePublicKey.slice(-4)}
           </p>
           <a
-            href={`https://stellar.expert/explorer/testnet/account/${status.enginePublicKey}`}
+            href={explorerUrl("account", status.enginePublicKey)}
             target="_blank"
             rel="noopener noreferrer"
             className="text-[10px] text-white/20 hover:text-blue-400 flex items-center gap-1 transition-colors"

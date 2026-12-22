@@ -1,3 +1,15 @@
+import { horizonAccountUrl } from "./network";
+
+interface HorizonBalance {
+  asset_type: string;
+  asset_code?: string;
+  balance: string;
+}
+
+interface HorizonAccountResponse {
+  balances?: HorizonBalance[];
+}
+
 export interface StellarBalance {
   xlm: string;
   otherAssets: Array<{ asset: string; balance: string }>;
@@ -6,17 +18,16 @@ export interface StellarBalance {
 
 export async function fetchStellarBalance(publicKey: string): Promise<StellarBalance> {
   try {
-    const res = await fetch(
-      `https://horizon-testnet.stellar.org/accounts/${publicKey}`,
-      { next: { revalidate: 30 } }
-    );
+    const res = await fetch(horizonAccountUrl(publicKey), {
+      next: { revalidate: 30 },
+    });
 
     if (!res.ok) {
       return { xlm: "0.0000000", otherAssets: [], isUnfunded: true };
     }
 
-    const data = await res.json();
-    const balances: any[] = data.balances ?? [];
+    const data = (await res.json()) as HorizonAccountResponse;
+    const balances = data.balances ?? [];
 
     const xlmBalance = balances.find((b) => b.asset_type === "native");
     const otherAssets = balances

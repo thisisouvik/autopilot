@@ -2,8 +2,8 @@
 import { FastifyInstance } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
-import { fetchRecentPayments } from "../lib/engine";
-import { processPaymentDirect } from "../engine/processor";
+import { fetchRecentPayments, executeRuleTransaction, isPaymentAlreadyProcessed } from "../lib/engine";
+import { doesPaymentMatchTrigger, parseAssetCode } from "../engine/processor";
 import { getHorizon } from "../stellar/horizon";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
@@ -103,18 +103,76 @@ export default async function autopilotRoutes(server: FastifyInstance) {
         const payments = await fetchRecentPayments(user.publicKey, 10);
 
         for (const payment of payments) {
-          const outcome = await processPaymentDirect({
-            userId: user.id,
-            publicKey: user.publicKey,
-            paymentHorizonId: payment.id,
-            amount: payment.amount,
-            asset: payment.asset || "XLM",
-            from: payment.from,
-            timestamp: payment.createdAt || new Date().toISOString(),
-          });
+          const alreadyDone = await isPaymentAlreadyProcessed(payment.id, sql);
+          if (alreadyDone) continue;
 
-          if (outcome.results && outcome.results.length > 0) {
-            for (const r of outcome.results) {
+          const paymentAmount = parseFloat(payment.amount);
+          // Rules execute in the same asset that was received.
+          const assetCode = parseAssetCode(payment.asset);
+
+          for (const rule of rules) {
+            const matches = doesPaymentMatchRule(payment, rule as any);
+            if (!matches || !assetCode) continue;
+
+            const execAmount = rule.isPercentage
+              ? (rule.amount / 100) * paymentAmount
+              : rule.amount;
+
+            if (execAmount <= 0.0000001) continue;
+            if (execAmount > paymentAmount) continue;
+
+            const execAmountStr = execAmount.toFixed(7);
+
+            if (dailyLimit !== null && spentToday + execAmount > dailyLimit) {
+              console.log(`[Engine] ⚠ Daily limit reached for ${user.publicKey.slice(0, 8)}… (${spentToday.toFixed(2)} / ${dailyLimit} XLM today)`);
+              continue;
+            }
+            if (weeklyLimit !== null && spentWeek + execAmount > weeklyLimit) {
+              console.log(`[Engine] ⚠ Weekly limit reached for ${user.publicKey.slice(0, 8)}…`);
+              continue;
+            }
+
+            const destination = process.env.AUTOPILOT_PUBLIC_KEY!;
+            const memo = rule.memo ?? `AutoPilot: ${rule.action} ${execAmountStr} ${assetCode}`;
+
+            try {
+              const txHash = await executeRuleTransaction(destination, execAmountStr, memo, assetCode);
+
+              await sql`
+                INSERT INTO "AutomatedTransaction" (
+                  id, "userId", "ruleId", amount, type, memo, "txHash", "createdAt"
+                )
+                VALUES (
+                  gen_random_uuid(),
+                  ${user.id}::uuid,
+                  ${rule.id}::uuid,
+                  ${execAmount},
+                  ${rule.action.toLowerCase()},
+                  ${memo},
+                  ${payment.id},
+                  NOW()
+                )
+              `;
+
+              results.push({
+                userId: user.id,
+                publicKey: user.publicKey,
+                ruleId: rule.id,
+                ruleAction: rule.action,
+                amount: execAmountStr,
+                txHash,
+                paymentId: payment.id,
+                status: "executed",
+              });
+
+              spentToday += execAmount;
+              spentWeek  += execAmount;
+
+              console.log(
+                `[Engine] ✓ Rule "${rule.action}" executed for ${user.publicKey.slice(0, 8)}… | ${execAmountStr} XLM | tx: ${txHash.slice(0, 16)}…`
+              );
+            } catch (execErr: any) {
+              console.error(`[Engine] ✗ Rule execution failed:`, execErr?.message ?? execErr);
               results.push({
                 userId: user.id,
                 publicKey: user.publicKey,
@@ -151,4 +209,12 @@ export default async function autopilotRoutes(server: FastifyInstance) {
     }
     return reply.status(405).send({ error: "Use POST" });
   });
+}
+
+function doesPaymentMatchRule(
+  payment: { amount: string; asset: string; from: string },
+  rule: { trigger: string; action: string }
+): boolean {
+  // Shared with the streaming/queue path so XLM and USDC are matched identically.
+  return doesPaymentMatchTrigger(rule.trigger, payment.asset);
 }

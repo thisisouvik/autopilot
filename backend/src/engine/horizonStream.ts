@@ -245,10 +245,51 @@ async function openGlobalStream(): Promise<void> {
       .cursor(currentCursor)
       .stream({
         onmessage: async (record: any) => {
-          reconnectDelayMs = 1_000;
-          const matched = await handleIncomingPaymentRecord(record);
-          if (!matched && record?.paging_token) {
-            await persistGlobalCursor(record.paging_token, false);
+          // We only care about incoming payments to this wallet (XLM or USDC)
+          if (record.type !== "payment") return;
+          if (record.to !== publicKey) return;
+
+          const asset = record.asset_type === "native"
+            ? "XLM"
+            : `${record.asset_code}:${record.asset_issuer}`;
+
+          console.log(
+            `[Stream] 💸 Payment detected | ${record.amount} ${asset} → ${publicKey.slice(0, 8)}…`
+          );
+
+          // Save cursor so we can resume on restart (best-effort)
+          try {
+            await saveHorizonCursor(publicKey, record.paging_token);
+          } catch {}
+
+          const jobData: PaymentJobData = {
+            userId,
+            publicKey,
+            paymentHorizonId: record.id,
+            amount: record.amount,
+            asset,
+            from: record.from,
+            createdAt: record.created_at,
+          };
+
+          // ─── PRIMARY: Process DIRECTLY without needing Redis/BullMQ ───
+          try {
+            const result = await processPaymentDirect(jobData);
+            console.log(`[Stream] ✅ Direct processing done:`, JSON.stringify(result));
+          } catch (directErr: any) {
+            console.error(`[Stream] ✗ Direct processing failed:`, directErr?.message);
+          }
+
+          // ─── SECONDARY: Also try BullMQ for retry reliability (best-effort) ───
+          try {
+            await getPaymentQueue().add(
+              `payment:${record.id}`,
+              jobData,
+              { jobId: record.id } // deduplication — won't double-process
+            );
+          } catch (queueErr: any) {
+            // This is fine — direct processing already ran above
+            console.warn(`[Stream] ⚠ BullMQ queue unavailable (Redis not connected): ${queueErr?.message}`);
           }
         },
         onerror: (err: any) => {

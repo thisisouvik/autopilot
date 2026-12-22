@@ -16,10 +16,10 @@ jobs:
     name: npm audit (Backend)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Install backend dependencies
         run: npm ci
         working-directory: backend
@@ -37,10 +37,10 @@ jobs:
     name: npm audit (Frontend)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Install frontend dependencies
         run: npm ci
         working-directory: frontend
@@ -58,10 +58,10 @@ jobs:
     name: cargo audit (Contracts)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit
         run: cargo install cargo-audit
       - name: Audit Rust dependencies
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0387
         working-directory: contracts

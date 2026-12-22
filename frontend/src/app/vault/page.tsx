@@ -15,8 +15,14 @@ import {
   CheckCircle2,
   X,
   ChevronRight,
+  ChevronLeft,
+  Copy,
+  Check,
+  ArrowRight,
 } from "lucide-react";
+import { isConnected, signTransaction } from "@stellar/varial-sdk";
 import DashboardShell from "@/components/DashboardShell";
+import { explorerUrl, ANCHOR_URL, NETWORK_LABEL } from "@/lib/network";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -37,6 +43,17 @@ interface VaultBalance {
   usdc: number;
   isActive: boolean;
   explorerUrl: string;
+}
+
+interface PrepareWithdrawResponse {
+  unsignedTxXdr?: string;
+  networkPassphrase?: string;
+  error?: string;
+}
+
+interface VaultActionResponse {
+  error?: string;
+  fundTxHash?: string;
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -69,54 +86,135 @@ const VAULT_META = {
 function WithdrawModal({
   vaultType,
   balance,
+  userPublicKey,
   onClose,
   onSuccess,
 }: {
   vaultType: "savings" | "investment";
   balance: VaultBalance | null;
+  userPublicKey?: string;
   onClose: () => void;
   onSuccess: () => void;
 }) {
+  const [step, setStep] = useState<"input" | "confirm">("input");
   const [asset, setAsset] = useState<"xlm" | "usdc">("xlm");
   const [amount, setAmount] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [fetchedDestKey, setFetchedDestKey] = useState("");
+  const [copied, setCopied] = useState(false);
 
-  const handleWithdraw = async () => {
-    if (!amount || isNaN(parseFloat(amount))) {
-      setError("Enter a valid amount");
-      return;
+  const destKey = userPublicKey || fetchedDestKey;
+
+  useEffect(() => {
+    if (userPublicKey) return;
+
+    let isMounted = true;
+    fetch("/api/auth/me", { credentials: "include" })
+      .then((r) => r.json() as Promise<{ user?: { publicKey?: string } }>)
+      .then((d) => {
+        if (isMounted && d.user?.publicKey) {
+          setFetchedDestKey(d.user.publicKey);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+    };
+  }, [userPublicKey]);
+
+  const copyDestKey = async () => {
+    if (!destKey) return;
+    await navigator.clipboard.writeText(destKey);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const validateAmount = (): number | null => {
+    const parsed = parseFloat(amount);
+    if (!amount || isNaN(parsed) || parsed <= 0) {
+      setError("Enter a valid amount greater than 0");
+      return null;
     }
-    
-    // Check reserve limit for XLM
+
     if (asset === "xlm" && balance) {
       const maxWithdrawable = Math.max(0, balance.xlm - 2.5);
-      if (parseFloat(amount) > maxWithdrawable) {
+      if (parsed > maxWithdrawable) {
         setError(`Insufficient funds. Minimum 2.5 XLM reserve required. Max: ${maxWithdrawable.toFixed(2)}`);
-        return;
+        return null;
       }
     } else if (asset === "usdc" && balance) {
-      if (parseFloat(amount) > balance.usdc) {
+      if (parsed > balance.usdc) {
         setError(`Insufficient USDC. Max: ${balance.usdc.toFixed(2)}`);
-        return;
+        return null;
       }
+    }
+
+    return parsed;
+  };
+
+  const handleProceedToConfirm = () => {
+    const valid = validateAmount();
+    if (valid !== null) {
+      setError("");
+      setStep("confirm");
+    }
+  };
+
+  const handleWithdraw = async () => {
+    const valid = validateAmount();
+    if (valid === null) {
+      setStep("input");
+      return;
     }
 
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`/api/vault/${vaultType}/withdraw`, {
+      // 1. Check if Varial wallet is installed and connected
+      const connectedRes = await isConnected();
+      if (!connectedRes?.isConnected) {
+        throw new Error("Varial wallet is not connected. Please install and unlock the Varial extension.");
+      }
+
+      // 2. Prepare unsigned Soroban withdrawal transaction from backend
+      const prepRes = await fetch(`/api/vault/${vaultType}/withdraw/prepare`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         body: JSON.stringify({ asset, amount }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      const prepData = (await prepRes.json()) as PrepareWithdrawResponse;
+      if (!prepRes.ok || !prepData.unsignedTxXdr) {
+        throw new Error(prepData.error || "Failed to prepare withdrawal transaction");
+      }
+
+      // 3. Prompt user for cryptographic authorization in Varial
+      const signRes = await signTransaction(prepData.unsignedTxXdr, {
+        networkPassphrase: prepData.networkPassphrase,
+        address: destKey || userPublicKey,
+      });
+
+      const signedTxXdr = typeof signRes === "string" ? signRes : signRes?.signedTxXdr;
+      if (!signedTxXdr) {
+        throw new Error(signRes?.error?.message || "Withdrawal signature was rejected in Varial wallet.");
+      }
+
+      // 4. Submit the cryptographically signed transaction to the backend
+      const res = await fetch(`/api/vault/${vaultType}/withdraw`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ signedTxXdr, asset, amount }),
+      });
+      const data = (await res.json()) as VaultActionResponse;
+      if (!res.ok) throw new Error(data.error || "Withdrawal failed");
+
       onSuccess();
       onClose();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error && e.message ? e.message : "Failed to process withdrawal");
     } finally {
       setLoading(false);
     }
@@ -128,85 +226,206 @@ function WithdrawModal({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={() => !loading && onClose()}
     >
       <motion.div
         initial={{ scale: 0.95, opacity: 0, y: 10 }}
         animate={{ scale: 1, opacity: 1, y: 0 }}
         exit={{ scale: 0.95, opacity: 0 }}
-        className="bg-[#0d0d0d] border border-white/[0.08] rounded-2xl p-6 w-full max-w-sm shadow-2xl"
+        className="bg-[#0d0d0d] border border-white/[0.08] rounded-2xl p-6 w-full max-w-sm shadow-2xl relative"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between mb-6">
-          <h3 className="text-base font-semibold text-white">
-            Withdraw from {VAULT_META[vaultType].label}
-          </h3>
-          <button onClick={onClose} className="text-white/30 hover:text-white/60 transition-colors">
+        <div className="flex items-center justify-between mb-5">
+          <div className="flex items-center gap-2">
+            {step === "confirm" && (
+              <button
+                type="button"
+                onClick={() => setStep("input")}
+                disabled={loading}
+                className="p-1 -ml-1 text-white/40 hover:text-white transition-colors rounded-lg disabled:opacity-50"
+                title="Back to edit"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            )}
+            <h3 className="text-base font-semibold text-white">
+              {step === "confirm" ? "Confirm Withdrawal" : `Withdraw from ${VAULT_META[vaultType].label}`}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={loading}
+            className="text-white/30 hover:text-white/60 transition-colors disabled:opacity-50"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Asset selector */}
-        <div className="flex gap-2 mb-4">
-          {(["xlm", "usdc"] as const).map((a) => (
-            <button
-              key={a}
-              onClick={() => setAsset(a)}
-              className={`flex-1 py-2 rounded-xl text-sm font-medium transition-all ${
-                asset === a
-                  ? "bg-white/10 text-white border border-white/15"
-                  : "text-white/30 hover:text-white/50 border border-white/[0.05]"
-              }`}
-            >
-              {a.toUpperCase()}
-            </button>
-          ))}
-        </div>
+        {step === "input" ? (
+          <div>
+            {/* Asset selector */}
+            <div className="flex gap-2 mb-4">
+              {(["xlm", "usdc"] as const).map((a) => (
+                <button
+                  type="button"
+                  key={a}
+                  onClick={() => {
+                    setAsset(a);
+                    setError("");
+                  }}
+                  className={`flex-1 py-2 rounded-xl text-sm font-medium transition-all ${
+                    asset === a
+                      ? "bg-white/10 text-white border border-white/15"
+                      : "text-white/30 hover:text-white/50 border border-white/[0.05]"
+                  }`}
+                >
+                  {a.toUpperCase()}
+                </button>
+              ))}
+            </div>
 
-        {/* Quick amounts */}
-        <div className="flex gap-2 mb-3">
-          {[25, 50, 75, 100].map((pct) => (
-            <button
-              key={pct}
-              onClick={() => {
-                if (balance) {
-                  const max = asset === "xlm" ? Math.max(0, balance.xlm - 2.5) : balance.usdc;
-                  setAmount(((pct / 100) * max).toFixed(4));
-                }
+            {/* Quick amounts */}
+            <div className="flex gap-2 mb-3">
+              {[25, 50, 75, 100].map((pct) => (
+                <button
+                  type="button"
+                  key={pct}
+                  onClick={() => {
+                    if (balance) {
+                      const max = asset === "xlm" ? Math.max(0, balance.xlm - 2.5) : balance.usdc;
+                      setAmount(((pct / 100) * max).toFixed(4));
+                      setError("");
+                    }
+                  }}
+                  className="flex-1 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] text-white/50 hover:bg-white/[0.08] hover:text-white/80 transition-colors border border-white/[0.04]"
+                >
+                  {pct === 100 ? "Max" : `${pct}%`}
+                </button>
+              ))}
+            </div>
+
+            <input
+              type="number"
+              placeholder="0.00"
+              value={amount}
+              onChange={(e) => {
+                setAmount(e.target.value);
+                setError("");
               }}
-              className="flex-1 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] text-white/50 hover:bg-white/[0.08] hover:text-white/80 transition-colors border border-white/[0.04]"
+              className="w-full px-4 py-3 bg-white/[0.04] border border-white/[0.08] rounded-xl text-white placeholder-white/20 text-sm focus:outline-none focus:border-white/20 mb-3"
+            />
+
+            {error && (
+              <p className="text-red-400 text-xs mb-3 flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {error}
+              </p>
+            )}
+
+            <p className="text-xs text-white/30 mb-4">
+              Funds will be sent to your connected wallet. A minimum reserve of 2.5 XLM must remain in the vault.
+            </p>
+
+            <button
+              type="button"
+              onClick={handleProceedToConfirm}
+              className="w-full py-2.5 rounded-xl bg-white text-black text-sm font-semibold hover:bg-white/90 transition-colors flex items-center justify-center gap-2"
             >
-              {pct === 100 ? "Max" : `${pct}%`}
+              Continue
+              <ArrowRight className="w-4 h-4" />
             </button>
-          ))}
-        </div>
+          </div>
+        ) : (
+          <div>
+            {/* Step 2: Confirmation Notice */}
+            <div className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/20 mb-4">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                <div className="text-xs text-amber-200/90 leading-relaxed">
+                  Send <span className="font-semibold text-white">{parseFloat(amount).toFixed(4)} {asset.toUpperCase()}</span> to{" "}
+                  <span className="font-mono font-semibold text-white">
+                    {destKey ? `${destKey.slice(0, 6)}...${destKey.slice(-4)}` : "your wallet"}
+                  </span>?
+                  <p className="mt-1 text-amber-400/80 font-medium">This cannot be undone.</p>
+                </div>
+              </div>
+            </div>
 
-        <input
-          type="number"
-          placeholder="0.00"
-          value={amount}
-          onChange={(e) => setAmount(e.target.value)}
-          className="w-full px-4 py-3 bg-white/[0.04] border border-white/[0.08] rounded-xl text-white placeholder-white/20 text-sm focus:outline-none focus:border-white/20 mb-3"
-        />
+            {/* Summary Details */}
+            <div className="space-y-2.5 p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.06] mb-4 text-xs">
+              <div className="flex justify-between items-center text-white/50">
+                <span>Amount</span>
+                <span className="text-white font-medium text-sm">
+                  {parseFloat(amount).toFixed(4)} {asset.toUpperCase()}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-white/50">
+                <span>From</span>
+                <span className="text-white font-medium">{VAULT_META[vaultType].label}</span>
+              </div>
+              <div className="flex justify-between items-center text-white/50">
+                <span>Destination</span>
+                <div className="flex items-center gap-1.5 text-white font-mono">
+                  <span>{destKey ? `${destKey.slice(0, 6)}...${destKey.slice(-4)}` : "Connected wallet"}</span>
+                  {destKey && (
+                    <button
+                      type="button"
+                      onClick={copyDestKey}
+                      className="text-white/30 hover:text-white transition-colors"
+                      title="Copy address"
+                    >
+                      {copied ? <Check className="w-3 h-3 text-green-400" /> : <Copy className="w-3 h-3" />}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex justify-between items-center text-white/50">
+                <span>Network</span>
+                <span className="text-blue-400 font-medium">Stellar Testnet</span>
+              </div>
+            </div>
 
-        {error && (
-          <p className="text-red-400 text-xs mb-3 flex items-center gap-1.5">
-            <AlertCircle className="w-3.5 h-3.5" /> {error}
-          </p>
+            <p className="text-[11px] text-white/40 mb-3 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+              Web3 non-custodial: You will be prompted to sign the Soroban withdrawal in your Varial wallet.
+            </p>
+
+            {error && (
+              <p className="text-red-400 text-xs mb-3 flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {error}
+              </p>
+            )}
+
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={loading}
+                className="flex-1 py-2.5 rounded-xl border border-white/10 hover:bg-white/[0.06] text-white/70 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleWithdraw}
+                disabled={loading}
+                className="flex-1 py-2.5 rounded-xl bg-white text-black text-xs font-semibold hover:bg-white/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowDownLeft className="w-3.5 h-3.5" />}
+                {loading ? "Signing with Varial…" : "Sign & Confirm Withdrawal"}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setStep("input")}
+              disabled={loading}
+              className="w-full text-center text-xs text-white/35 hover:text-white/70 transition-colors mt-3 disabled:opacity-50"
+            >
+              ← Back to edit amount
+            </button>
+          </div>
         )}
-
-        <p className="text-xs text-white/30 mb-4">
-          Funds will be sent to your connected wallet. A minimum reserve of 2.5 XLM must remain in the vault.
-        </p>
-
-        <button
-          onClick={handleWithdraw}
-          disabled={loading}
-          className="w-full py-2.5 rounded-xl bg-white text-black text-sm font-semibold hover:bg-white/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-        >
-          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowDownLeft className="w-4 h-4" />}
-          {loading ? "Processing…" : "Withdraw"}
-        </button>
       </motion.div>
     </motion.div>
   );
@@ -216,31 +435,49 @@ function WithdrawModal({
 
 function VaultCard({
   vault,
+  userPublicKey,
   onRefresh,
 }: {
   vault: VaultData;
+  userPublicKey?: string;
   onRefresh: () => void;
 }) {
   const meta = VAULT_META[vault.type];
   const Icon = meta.icon;
   const [balance, setBalance] = useState<VaultBalance | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
   const [showWithdraw, setShowWithdraw] = useState(false);
 
-  const fetchBalance = useCallback(async () => {
-    setRefreshing(true);
+  const loadBalance = useCallback(async (): Promise<VaultBalance | null> => {
     try {
       const res = await fetch(`/api/vault/${vault.type}/balance`, {
         credentials: "include",
       });
-      if (res.ok) setBalance(await res.json());
+      if (res.ok) {
+        return (await res.json()) as VaultBalance;
+      }
     } catch {}
-    setRefreshing(false);
+    return null;
   }, [vault.type]);
 
+  const fetchBalance = useCallback(async () => {
+    setRefreshing(true);
+    const data = await loadBalance();
+    if (data) setBalance(data);
+    setRefreshing(false);
+  }, [loadBalance]);
+
   useEffect(() => {
-    fetchBalance();
-  }, [fetchBalance]);
+    let active = true;
+    void loadBalance().then((data) => {
+      if (!active) return;
+      if (data) setBalance(data);
+      setRefreshing(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadBalance]);
 
   return (
     <>
@@ -293,10 +530,19 @@ function VaultCard({
           </div>
         </div>
 
-        {/* Public Key */}
+        {/* Public Key / Contract ID */}
         <div className="bg-black/20 rounded-xl px-3 py-2 mb-4 flex items-center justify-between">
           <div>
-            <p className="text-[10px] text-white/25 mb-0.5">Stellar Address</p>
+            <div className="flex items-center gap-1.5 mb-0.5">
+              <p className="text-[10px] text-white/25">
+                {vault.publicKey.startsWith("C") ? "Soroban Contract ID" : "Stellar Address"}
+              </p>
+              {vault.publicKey.startsWith("C") && (
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400 border border-purple-500/20 font-medium">
+                  Smart Contract
+                </span>
+              )}
+            </div>
             <p className="text-xs font-mono text-white/50">
               {vault.publicKey.slice(0, 10)}…{vault.publicKey.slice(-6)}
             </p>
@@ -307,7 +553,7 @@ function VaultCard({
               target="_blank"
               rel="noopener noreferrer"
               className="text-white/25 hover:text-white/60 transition-colors"
-              title="View on Stellar Expert"
+              title="View on Stellar Expert / Soroban Explorer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
@@ -333,7 +579,7 @@ function VaultCard({
           </button>
           {vault.fundTxHash && (
             <a
-              href={`https://stellar.expert/explorer/testnet/tx/${vault.fundTxHash}`}
+              href={explorerUrl("tx", vault.fundTxHash)}
               target="_blank"
               rel="noopener noreferrer"
               className="ml-auto flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs text-white/30 hover:text-white/60 bg-white/[0.04] border border-white/[0.06] transition-all"
@@ -349,6 +595,7 @@ function VaultCard({
           <WithdrawModal
             vaultType={vault.type}
             balance={balance}
+            userPublicKey={userPublicKey}
             onClose={() => setShowWithdraw(false)}
             onSuccess={onRefresh}
           />
@@ -382,12 +629,12 @@ function CreateVaultCard({
         method: "POST",
         credentials: "include",
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      const data = (await res.json()) as VaultActionResponse;
+      if (!res.ok) throw new Error(data.error || "Failed to create vault");
       setSuccess(`${meta.label} created! Tx: ${data.fundTxHash?.slice(0, 16)}…`);
       setTimeout(onCreate, 1500);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error && e.message ? e.message : "Failed to create vault");
     } finally {
       setLoading(false);
     }
@@ -451,15 +698,34 @@ export default function VaultPage() {
     setLoading(true);
     try {
       const res = await fetch("/api/vault", { credentials: "include" });
-      if (res.ok) setVaults(await res.json());
-    } catch {}
-    setLoading(false);
+      if (res.ok) {
+        const data = await res.json();
+        setVaults(Array.isArray(data) ? data : (data.vaults ?? []));
+      }
+    } catch {} finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    fetchUser();
-    fetchVaults();
-  }, [fetchVaults]);
+    let isMounted = true;
+    async function init() {
+      await fetchUser();
+      try {
+        const res = await fetch("/api/vault", { credentials: "include" });
+        if (res.ok && isMounted) {
+          const data = await res.json();
+          setVaults(Array.isArray(data) ? data : (data.vaults ?? []));
+        }
+      } catch {} finally {
+        if (isMounted) setLoading(false);
+      }
+    }
+    init();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   const savingsVault = vaults.find((v) => v.type === "savings");
   const investVault = vaults.find((v) => v.type === "investment");
@@ -500,13 +766,13 @@ export default function VaultPage() {
           ) : (
             <div className="grid sm:grid-cols-2 gap-4">
               {savingsVault ? (
-                <VaultCard vault={savingsVault} onRefresh={fetchVaults} />
+                <VaultCard vault={savingsVault} userPublicKey={publicKey} onRefresh={fetchVaults} />
               ) : (
                 <CreateVaultCard type="savings" onCreate={fetchVaults} />
               )}
 
               {investVault ? (
-                <VaultCard vault={investVault} onRefresh={fetchVaults} />
+                <VaultCard vault={investVault} userPublicKey={publicKey} onRefresh={fetchVaults} />
               ) : (
                 <CreateVaultCard type="investment" onCreate={fetchVaults} />
               )}
@@ -548,15 +814,15 @@ export default function VaultPage() {
             </motion.div>
           )}
 
-          {/* Testnet USDC */}
-          {!loading && (
+          {/* Test USDC faucet — only exists on testnet, so hidden on mainnet */}
+          {!loading && ANCHOR_URL && (
             <div className="mt-4 p-4 rounded-xl bg-white/[0.02] border border-white/[0.05] flex items-center justify-between">
               <div>
-                <p className="text-xs font-medium text-white/50">Get testnet USDC</p>
-                <p className="text-[11px] text-white/25 mt-0.5">Free from the Stellar Anchor testnet</p>
+                <p className="text-xs font-medium text-white/50">Get {NETWORK_LABEL} USDC</p>
+                <p className="text-[11px] text-white/25 mt-0.5">Free from the Stellar Anchor {NETWORK_LABEL}</p>
               </div>
               <a
-                href="https://testanchor.stellar.org/sep24/info"
+                href={ANCHOR_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.04] border border-white/[0.08] text-xs text-white/40 hover:text-white/70 transition-colors"

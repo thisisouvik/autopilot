@@ -10,48 +10,87 @@
  * DELETE /api/vault/:type     → close vault (merge XLM back to wallet)
  */
 
-import { FastifyInstance } from "fastify";
+import { FastifyInstance, FastifyRequest } from "fastify";
 import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import {
   createVaultOnChain,
   getVaultBalance,
-  depositXLMToVault,
-  depositUSDCToVault,
-  withdrawXLMFromVault,
-  withdrawUSDCFromVault,
+  prepareWithdrawTransaction,
+  submitSignedWithdrawTransaction,
   closeVault,
   VaultType,
 } from "../stellar/vault";
+import { explorerUrl, NETWORK_LABEL } from "../config/network";
+import { buildPage, parsePagination } from "../lib/pagination";
+import { createChildLogger } from "../lib/logger";
+import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
+import { CircuitOpenError, isTransientUpstreamError } from "../lib/circuitBreaker";
+import { parseBody, parseParams } from "../schemas/common";
+import {
+  vaultPrepareWithdrawBodySchema,
+  vaultTypeParamsSchema,
+  vaultWithdrawBodySchema,
+} from "../schemas/vault";
 
-const VALID_TYPES: VaultType[] = ["savings", "investment"];
+const log = createChildLogger("routes:vault");
+
+export interface AuthUser {
+  id: string;
+  publicKey: string;
+}
+
+declare module "fastify" {
+  interface FastifyRequest {
+    user: AuthUser;
+  }
+}
+
+export type AuthRequest<
+  RouteGeneric extends {
+    Params?: any;
+    Querystring?: any;
+    Body?: any;
+  } = {}
+> = FastifyRequest<RouteGeneric> & { user: AuthUser };
 
 export default async function vaultRoutes(server: FastifyInstance) {
   server.addHook("onRequest", verifyAuth);
 
   // ── List all vaults ───────────────────────────────────────────────────
 
-  server.get("/", async (request, reply) => {
+  server.get<{ Querystring: Record<string, string | undefined> }>("/", async (request, reply) => {
     const sql = getDb();
-    const vaults = await sql`
-      SELECT id, type, "publicKey", "xlmBalance", "usdcBalance", "fundTxHash", "createdAt"
-      FROM "Vault"
-      WHERE "userId" = ${request.user.id}::uuid
-      ORDER BY "createdAt" ASC
-    `;
-    return reply.send(vaults);
+    const pagination = parsePagination(request.query as any, { defaultLimit: 20, maxLimit: 50 });
+    if (!pagination.ok) return reply.status(400).send({ error: pagination.error });
+
+    const vaults = pagination.cursor
+      ? await sql`
+          SELECT id, type, "publicKey", "xlmBalance", "usdcBalance", "fundTxHash", "createdAt"
+          FROM "Vault"
+          WHERE "userId" = ${request.user.id}::uuid
+            AND ("createdAt", id) < (${pagination.cursor.createdAt}::timestamptz, ${pagination.cursor.id}::uuid)
+          ORDER BY "createdAt" DESC, id DESC
+          LIMIT ${pagination.limit + 1}
+        `
+      : await sql`
+          SELECT id, type, "publicKey", "xlmBalance", "usdcBalance", "fundTxHash", "createdAt"
+          FROM "Vault"
+          WHERE "userId" = ${request.user.id}::uuid
+          ORDER BY "createdAt" DESC, id DESC
+          LIMIT ${pagination.limit + 1}
+          OFFSET ${pagination.offset}
+        `;
+    const page = buildPage(vaults as any[], pagination);
+    return reply.send({ vaults: page.items, pagination: page.pagination });
   });
 
   // ── Create a vault ────────────────────────────────────────────────────
 
-  server.post("/:type", async (request, reply) => {
-    const { type } = request.params as { type: string };
-
-    if (!VALID_TYPES.includes(type as VaultType)) {
-      return reply.status(400).send({
-        error: `Invalid vault type. Must be one of: ${VALID_TYPES.join(", ")}`,
-      });
-    }
+  server.post<{ Params: { type: string } }>("/:type", async (request, reply) => {
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
 
     const sql = getDb();
 
@@ -83,7 +122,8 @@ export default async function vaultRoutes(server: FastifyInstance) {
     try {
       const { publicKey, encryptedSecret, fundTxHash } = await createVaultOnChain(
         request.user.id,
-        type as VaultType
+        type as VaultType,
+        request.user.publicKey
       );
 
       const inserted = await sql`
@@ -91,18 +131,23 @@ export default async function vaultRoutes(server: FastifyInstance) {
           (id, "userId", type, "publicKey", "encryptedSecret", "fundTxHash", "createdAt", "updatedAt")
         VALUES
           (gen_random_uuid(), ${request.user.id}::uuid, ${type},
-           ${publicKey}, ${encryptedSecret}, ${fundTxHash}, NOW(), NOW())
+           ${publicKey}, ${encryptedSecret ?? null}, ${fundTxHash}, NOW(), NOW())
         RETURNING id, type, "publicKey", "fundTxHash", "createdAt"
       `;
 
+      const expType = publicKey.startsWith("C") ? "contract" : "account";
+
       return reply.status(201).send({
-        message: `${type} vault created on Stellar testnet`,
+        message: `${type} vault created on Stellar ${NETWORK_LABEL} (Non-custodial Soroban Vault)`,
         vault: inserted[0],
         fundTxHash,
-        explorerUrl: `https://stellar.expert/explorer/testnet/tx/${fundTxHash}`,
+        explorerUrl: explorerUrl(expType, publicKey),
       });
     } catch (err: any) {
-      console.error("[Vault] ✗ Failed to create %s vault:", type, err?.message);
+      const reqLog = request.log?.child
+        ? request.log.child({ module: "routes:vault", userId: request.user.id, vaultType: type })
+        : log.child({ userId: request.user.id, vaultType: type });
+      reqLog.error({ err: err?.message ?? "Unknown error" }, "Failed to create vault");
       return reply.status(500).send({
         error: `Failed to create vault: ${err?.message ?? "Unknown error"}`,
       });
@@ -111,8 +156,19 @@ export default async function vaultRoutes(server: FastifyInstance) {
 
   // ── Get live balance ──────────────────────────────────────────────────
 
-  server.get("/:type/balance", async (request, reply) => {
-    const { type } = request.params as { type: string };
+  server.get<{ Params: { type: string } }>("/:type/balance", async (request, reply) => {
+    const balanceAllowed = await enforceSlidingRateLimit(
+      reply,
+      `vault-balance:wallet:${request.user.publicKey}`,
+      RATE_LIMIT_TIERS.balance.max,
+      RATE_LIMIT_TIERS.balance.windowSecs,
+      "Too many balance requests. Please wait a moment.",
+    );
+    if (!balanceAllowed) return;
+
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
     const sql = getDb();
 
     const vaults = await sql`
@@ -146,22 +202,95 @@ export default async function vaultRoutes(server: FastifyInstance) {
         explorerUrl: balance.explorerUrl,
       });
     } catch (err: any) {
+      if (err instanceof CircuitOpenError || isTransientUpstreamError(err)) {
+        const retryAfter = err instanceof CircuitOpenError ? err.retryAfterSeconds : 30;
+        reply.header("Retry-After", String(retryAfter));
+        return reply.status(503).send({
+          error: "Stellar Horizon is temporarily unavailable. Please retry shortly.",
+          retryAfterSeconds: retryAfter,
+        });
+      }
       return reply.status(500).send({ error: err?.message });
     }
   });
 
   // ── Withdraw from vault ───────────────────────────────────────────────
 
-  server.post("/:type/withdraw", async (request, reply) => {
-    const { type } = request.params as { type: string };
-    const { asset = "xlm", amount } = request.body as {
-      asset?: "xlm" | "usdc";
-      amount: string;
-    };
+  // ── Prepare withdrawal (Soroban non-custodial wallet sign flow) ───────
 
-    if (!amount || isNaN(parseFloat(amount))) {
-      return reply.status(400).send({ error: "amount is required and must be a number" });
+  server.post<{
+    Params: { type: string };
+    Body: { asset?: "xlm" | "usdc"; amount: string | number };
+  }>("/:type/withdraw/prepare", async (request, reply) => {
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const parsedBody = parseBody(vaultPrepareWithdrawBodySchema, request.body, reply);
+    if (!parsedBody.ok) return;
+
+    const { type } = parsedParams.data;
+    const { asset, amount } = parsedBody.data;
+
+    const sql = getDb();
+    const vaults = await sql`
+      SELECT "publicKey" FROM "Vault"
+      WHERE "userId" = ${request.user.id}::uuid AND type = ${type}
+      LIMIT 1
+    `;
+
+    if (vaults.length === 0) {
+      return reply.status(404).send({ error: `No ${type} vault found.` });
     }
+
+    try {
+      const prepared = await prepareWithdrawTransaction(
+        vaults[0].publicKey as string,
+        request.user.publicKey,
+        asset,
+        amount.toFixed(7)
+      );
+
+      return reply.send({
+        success: true,
+        type,
+        asset,
+        amount: amount.toString(),
+        unsignedTxXdr: prepared.unsignedTxXdr,
+        networkPassphrase: prepared.networkPassphrase,
+        contractId: prepared.contractId,
+      });
+    } catch (err: any) {
+      if (err instanceof CircuitOpenError || isTransientUpstreamError(err)) {
+        const retryAfter = err instanceof CircuitOpenError ? err.retryAfterSeconds : 30;
+        reply.header("Retry-After", String(retryAfter));
+        return reply.status(503).send({
+          error: "Stellar Horizon is temporarily unavailable. Please retry shortly.",
+          retryAfterSeconds: retryAfter,
+        });
+      }
+      return reply.status(500).send({ error: err?.message });
+    }
+  });
+
+  // ── Execute/Submit withdrawal (Requires Web3 wallet cryptographic signature) ──
+
+  server.post<{
+    Params: { type: string };
+    Body?: { signedTxXdr?: string; asset?: string; amount?: string | number };
+  }>("/:type/withdraw", async (request, reply) => {
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+
+    const rawBody = request.body as Record<string, unknown> | undefined;
+    const parsedBody = parseBody(
+      vaultWithdrawBodySchema,
+      request.body,
+      reply,
+      () => (rawBody?.signedTxXdr === undefined ? { requiresSignature: true } : undefined),
+    );
+    if (!parsedBody.ok) return;
+
+    const { type } = parsedParams.data;
+    const { signedTxXdr } = parsedBody.data;
 
     const sql = getDb();
     const vaults = await sql`
@@ -174,39 +303,26 @@ export default async function vaultRoutes(server: FastifyInstance) {
       return reply.status(404).send({ error: `No ${type} vault found.` });
     }
 
-    const vault = vaults[0];
-
+    // Web3 cryptographic authorization: submit the user's wallet-signed transaction
     try {
-      let txHash: string;
-
-      if (asset === "usdc") {
-        txHash = await withdrawUSDCFromVault(
-          vault.encryptedSecret as string,
-          request.user.publicKey,
-          parseFloat(amount).toFixed(7)
-        );
-      } else {
-        txHash = await withdrawXLMFromVault(
-          vault.encryptedSecret as string,
-          request.user.publicKey,
-          parseFloat(amount).toFixed(7)
-        );
-      }
-
+      const txHash = await submitSignedWithdrawTransaction(signedTxXdr);
       return reply.send({
         success: true,
         txHash,
-        explorerUrl: `https://stellar.expert/explorer/${process.env.STELLAR_NETWORK === "mainnet" ? "public" : "testnet"}/tx/${txHash}`,
+        explorerUrl: explorerUrl("tx", txHash),
       });
     } catch (err: any) {
-      return reply.status(500).send({ error: err?.message });
+      return reply.status(500).send({ error: `Transaction submission failed: ${err?.message}` });
     }
   });
 
   // ── Close vault ───────────────────────────────────────────────────────
 
-  server.delete("/:type", async (request, reply) => {
-    const { type } = request.params as { type: string };
+  server.delete<{ Params: { type: string } }>("/:type", async (request, reply) => {
+    const parsedParams = parseParams(vaultTypeParamsSchema, request.params, reply);
+    if (!parsedParams.ok) return;
+    const { type } = parsedParams.data;
+
     const sql = getDb();
 
     const vaults = await sql`
@@ -221,6 +337,16 @@ export default async function vaultRoutes(server: FastifyInstance) {
 
     const vault = vaults[0];
 
+    // For non-custodial Soroban smart contracts, closing must be signed by the owner
+    if (!vault.encryptedSecret) {
+      return reply.status(400).send({
+        error:
+          "Vault is non-custodial (Soroban smart contract). Closing or draining vault must be initiated and signed by your Web3 wallet.",
+        isNonCustodial: true,
+        contractId: vault.publicKey,
+      });
+    }
+
     try {
       const txHash = await closeVault(
         vault.encryptedSecret as string,
@@ -231,10 +357,15 @@ export default async function vaultRoutes(server: FastifyInstance) {
 
       return reply.send({
         success: true,
-        message: `${type} vault closed. All XLM returned to your wallet.`,
+        message: `${type} vault closed. All funds returned to your wallet.`,
         txHash,
       });
     } catch (err: any) {
+      // A missing trustline on the user's wallet is a user-fixable condition,
+      // not a server fault — surface it as a 400 with the actionable message.
+      if (err?.message?.includes("Cannot close vault")) {
+        return reply.status(400).send({ error: err.message });
+      }
       return reply.status(500).send({ error: err?.message });
     }
   });

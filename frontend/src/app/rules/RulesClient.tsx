@@ -2,13 +2,12 @@
 
 import { useState, useCallback } from "react";
 import {
-  Zap, Pause, Play, Trash2, Edit3, DollarSign,
-  Calendar, ChevronRight, Sparkles, CheckCircle2, X,
+  Zap, Trash2, Edit3, ChevronRight, Sparkles, X,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 
-interface Rule {
+export interface Rule {
   id: string;
   trigger: string;
   action: string;
@@ -51,12 +50,21 @@ function RuleSheet({
   onDelete: (id: string) => void;
 }) {
   const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
 
   const handleDelete = async () => {
     setDeleting(true);
-    await fetch(`/api/rules/${rule.id}`, { method: "DELETE" });
-    onDelete(rule.id);
-    onClose();
+    setError("");
+    try {
+      const res = await fetch(`/api/rules/${rule.id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed to delete rule. Please try again.");
+      onDelete(rule.id);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete rule. Please try again.");
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const accentMap: Record<string, string> = {
@@ -137,6 +145,7 @@ function RuleSheet({
             <Trash2 className="w-4 h-4" />
             {deleting ? "Deleting…" : "Delete rule"}
           </button>
+          {error && <p className="text-xs text-red-400">{error}</p>}
         </div>
       </motion.div>
     </AnimatePresence>
@@ -259,11 +268,21 @@ export default function RulesClient({ initialRules }: { initialRules: Rule[] }) 
             </div>
             <p className="text-sm font-semibold text-white/50">No rules yet</p>
             <p className="text-xs text-white/25 mt-1.5 max-w-xs">
-              Create your first automation rule using AutoPilot AI.
+              Rules watch for payments or schedules and automatically move the amount you choose into a vault.
             </p>
+            <div className="mt-5 grid sm:grid-cols-2 gap-2 w-full max-w-md text-left">
+              <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] px-3.5 py-3">
+                <p className="text-[10px] uppercase tracking-wider text-blue-400/70 mb-1">Payment example</p>
+                <p className="text-xs text-white/45">When I receive XLM, save 10%</p>
+              </div>
+              <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] px-3.5 py-3">
+                <p className="text-[10px] uppercase tracking-wider text-purple-400/70 mb-1">Schedule example</p>
+                <p className="text-xs text-white/45">Invest 5 XLM every Monday</p>
+              </div>
+            </div>
             <Link
               href="/chat"
-              className="mt-5 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-all"
+              className="mt-6 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-all"
             >
               <Sparkles className="w-4 h-4" />
               Create first rule

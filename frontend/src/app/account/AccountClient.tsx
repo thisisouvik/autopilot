@@ -1,13 +1,14 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { explorerUrl } from "@/lib/network";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Copy, Check, ExternalLink, Zap, Shield, Crown,
   AlertTriangle, LogOut, Loader2, ChevronRight,
-  DollarSign, Calendar, TrendingUp, Clock, X,
-  CheckCircle2, ArrowUpRight, ArrowDownLeft,
+  Calendar, TrendingUp, Clock, X,
+  CheckCircle2, ArrowDownLeft,
 } from "lucide-react";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -86,7 +87,7 @@ function WalletCard({ publicKey }: { publicKey: string }) {
               </AnimatePresence>
             </button>
             <a
-              href={`https://stellar.expert/explorer/testnet/account/${publicKey}`}
+              href={explorerUrl("account", publicKey)}
               target="_blank" rel="noopener noreferrer"
               className="p-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] transition-colors"
               title="View on Stellar Expert"
@@ -218,17 +219,24 @@ function LimitRow({
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState(value !== null ? String(value) : "");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
   const handleSave = async () => {
     setSaving(true);
-    const parsed = input.trim() === "" ? null : parseFloat(input);
-    await onSave(isNaN(parsed as number) ? null : parsed);
-    setSaving(false);
-    setEditing(false);
+    setError("");
+    try {
+      const parsed = input.trim() === "" ? null : parseFloat(input);
+      await onSave(isNaN(parsed as number) ? null : parsed);
+      setEditing(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save limit. Please try again.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className="flex items-center gap-4 px-6 py-4 border-b border-white/[0.04] last:border-0">
+    <div className="relative flex items-center gap-4 px-6 py-4 border-b border-white/[0.04] last:border-0">
       <div className="w-8 h-8 rounded-lg bg-white/[0.04] flex items-center justify-center shrink-0">
         <Icon className="w-3.5 h-3.5 text-white/35" />
       </div>
@@ -287,6 +295,7 @@ function LimitRow({
           </motion.button>
         )}
       </AnimatePresence>
+      {error && <p className="absolute mt-1 text-xs text-red-400">{error}</p>}
     </div>
   );
 }
@@ -299,11 +308,12 @@ function SpendingLimits({
   onUpdate: (key: "dailyLimit" | "weeklyLimit", val: number | null) => void;
 }) {
   const save = async (key: "dailyLimit" | "weeklyLimit", val: number | null) => {
-    await fetch("/api/account", {
+    const res = await fetch("/api/account", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ [key]: val }),
     });
+    if (!res.ok) throw new Error("Failed to save limit. Please try again.");
     onUpdate(key, val);
   };
 
@@ -378,7 +388,7 @@ function TxHistory({ transactions }: { transactions: Tx[] }) {
             const cfg = typeConfig[tx.type] ?? typeConfig.default;
             const Icon = cfg.icon;
             const stellarUrl = tx.txHash
-              ? `https://stellar.expert/explorer/testnet/tx/${tx.txHash}`
+              ? explorerUrl("tx", tx.txHash)
               : null;
 
             return (
@@ -429,6 +439,8 @@ function TxHistory({ transactions }: { transactions: Tx[] }) {
 
 // ── Upgrade Modal ─────────────────────────────────────────────────────────────
 function UpgradeModal({ onClose }: { onClose: () => void }) {
+  const [showComingSoon, setShowComingSoon] = useState(false);
+
   return (
     <AnimatePresence>
       <motion.div
@@ -483,14 +495,29 @@ function UpgradeModal({ onClose }: { onClose: () => void }) {
 
             <button
               className="w-full py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 text-black font-bold text-sm flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
-              onClick={() => alert("Payment integration coming soon! This is a testnet demo.")}
+              onClick={() => setShowComingSoon(true)}
+              aria-describedby={showComingSoon ? "upgrade-coming-soon" : undefined}
             >
               <Crown className="w-4 h-4" />
               Upgrade Now — $4.99/mo
             </button>
-            <p className="text-[11px] text-white/20 text-center mt-3">
-              Testnet demo · Payment integration coming soon
-            </p>
+            {showComingSoon ? (
+              <div
+                id="upgrade-coming-soon"
+                role="status"
+                aria-live="polite"
+                className="mt-3 flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2.5"
+              >
+                <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                <p className="text-xs leading-5 text-amber-200/80">
+                  Payments are coming soon. This testnet demo will not charge you.
+                </p>
+              </div>
+            ) : (
+              <p className="text-[11px] text-white/20 text-center mt-3">
+                Testnet demo · Payment integration coming soon
+              </p>
+            )}
           </div>
         </motion.div>
       </motion.div>
@@ -503,11 +530,20 @@ function DangerZone() {
   const router = useRouter();
   const [showConfirm, setShowConfirm] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [error, setError] = useState("");
 
   const handleDisconnect = async () => {
     setDisconnecting(true);
-    await fetch("/api/account/disconnect", { method: "POST" });
-    router.push("/onboarding");
+    setError("");
+    try {
+      const res = await fetch("/api/account/disconnect", { method: "POST" });
+      if (!res.ok) throw new Error("Failed to disconnect wallet. Please try again.");
+      router.push("/onboarding");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to disconnect wallet. Please try again.");
+    } finally {
+      setDisconnecting(false);
+    }
   };
 
   return (
@@ -561,6 +597,7 @@ function DangerZone() {
               </motion.div>
             )}
           </AnimatePresence>
+          {error && <p className="text-xs text-red-400 mt-3">{error}</p>}
         </div>
       </div>
     </div>
@@ -573,15 +610,27 @@ export default function AccountClient({ publicKey }: { publicKey: string }) {
   const [loading, setLoading] = useState(true);
   const [showUpgrade, setShowUpgrade] = useState(false);
 
-  const fetchData = useCallback(async () => {
-    try {
-      const res = await fetch("/api/account");
-      if (res.ok) setData(await res.json());
-    } catch {}
-    setLoading(false);
+  useEffect(() => {
+    let isMounted = true;
+    async function loadAccount() {
+      try {
+        const res = await fetch("/api/account");
+        if (res.ok && isMounted) {
+          setData(await res.json());
+        }
+      } catch {
+        // network or server error handled gracefully
+      } finally {
+        if (isMounted) {
+          setLoading(false);
+        }
+      }
+    }
+    loadAccount();
+    return () => {
+      isMounted = false;
+    };
   }, []);
-
-  useEffect(() => { fetchData(); }, [fetchData]);
 
   const updateLimit = (key: "dailyLimit" | "weeklyLimit", val: number | null) => {
     setData(prev => prev ? { ...prev, [key]: val } : prev);

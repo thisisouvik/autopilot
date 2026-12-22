@@ -15,6 +15,9 @@ vi.mock("../lib/db", () => ({
 
 vi.mock("../lib/redis", () => ({
   checkRateLimit: mockCheckRateLimit,
+  cacheGet: async () => null,
+  cacheSet: async () => {},
+  cacheDel: async () => {},
 }));
 
 vi.mock("groq-sdk", () => ({

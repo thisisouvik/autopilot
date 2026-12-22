@@ -9,16 +9,20 @@ export const authLoginBodySchema = z.object({
   publicKey: stellarPublicKeySchema,
   challengeId: z
     .string({
-      required_error: "challengeId and signature are required",
-      invalid_type_error: "challengeId must be a string",
+      error: (issue) =>
+        issue.input === undefined
+          ? "challengeId and signature are required"
+          : "challengeId must be a string",
     })
     .trim()
     .min(1, "challengeId and signature are required")
     .uuid("Invalid challengeId format"),
   signature: z
     .string({
-      required_error: "challengeId and signature are required",
-      invalid_type_error: "signature must be a string",
+      error: (issue) =>
+        issue.input === undefined
+          ? "challengeId and signature are required"
+          : "signature must be a string",
     })
     .trim()
     .min(1, "challengeId and signature are required")

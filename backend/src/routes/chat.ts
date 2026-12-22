@@ -6,6 +6,11 @@ import { getDb } from "../lib/db";
 import { buildAiContext, computeActivityStats, buildRuleContext } from "../lib/insights";
 import { createChildLogger } from "../lib/logger";
 import { recordRpcError } from "../lib/metrics";
+import { safeCacheGet, safeCacheSet } from "../lib/cache";
+import { CircuitBreaker, CircuitOpenError, isTransientUpstreamError } from "../lib/circuitBreaker";
+import { RATE_LIMIT_TIERS, enforceSlidingRateLimit } from "../lib/rateLimit";
+import { parseBody } from "../schemas/common";
+import { chatRequestBodySchema, parseChatAiOutput } from "../schemas/chat";
 import Groq from "groq-sdk";
 
 const log = createChildLogger("routes:chat");
@@ -194,13 +199,13 @@ Return ONLY valid JSON, no markdown formatting.`;
 
       // The model can emit an asset that contradicts its own trigger text.
       // Reconcile them here so the matcher and the executor agree.
-      const { asset, trigger, corrected } = normalizeRuleAsset(parsed);
+      const { asset, trigger, corrected } = normalizeRuleAsset(ruleIntent);
       const reqLog = request.log?.child
         ? request.log.child({ module: "routes:chat", userId: request.user!.id })
         : log.child({ userId: request.user!.id });
       if (corrected) {
         reqLog.warn(
-          { asset, trigger, modelAsset: parsed.asset },
+          { asset, trigger, modelAsset: ruleIntent.asset },
           "Reconciled rule asset with trigger text",
         );
       }

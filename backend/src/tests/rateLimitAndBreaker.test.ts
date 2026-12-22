@@ -64,7 +64,7 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   };
 });
 
-import { checkRateLimit } from "../lib/redis";
+import { checkRateLimit, setRedisClientForTest } from "../lib/redis";
 import { CircuitBreaker, CircuitOpenError } from "../lib/circuitBreaker";
 import { populateUserFromSession, resolveRateLimitKey, resolveTierMax } from "../lib/rateLimit";
 import authRoutes from "../routes/auth";
@@ -113,9 +113,11 @@ describe("Sliding-Window Rate Limiting, Circuit Breaker & Caching (Issue #228)",
     groqCircuitBreaker.reset();
     horizonCircuitBreaker.reset();
     vi.clearAllMocks();
+    setRedisClientForTest(mockRedis as any);
   });
 
   afterEach(() => {
+    setRedisClientForTest(null);
     vi.useRealTimers();
   });
 
@@ -129,8 +131,8 @@ describe("Sliding-Window Rate Limiting, Circuit Breaker & Caching (Issue #228)",
       expect(res.allowed).toBe(true);
     }
 
-    // Move 30s into window 1 (prevWeight = 0.5 -> weighted prev = 4)
-    vi.advanceTimersByTime(30_000);
+    // Move into window 1 (60s) + 30s into window 1 (prevWeight = 0.5 -> weighted prev = 4)
+    vi.advanceTimersByTime(90_000);
 
     // 6 requests allowed (4 + 6 = 10), 7th exceeds sliding quota (4 + 7 = 11 > 10)
     for (let i = 0; i < 6; i++) {
@@ -395,14 +397,28 @@ describe("Sliding-Window Rate Limiting, Circuit Breaker & Caching (Issue #228)",
 
     const createMockIoredis = () => ({
       defineCommand: vi.fn(),
-      rateLimit: async (key: string, timeWindow: number, max: number) => {
+      rateLimit: (
+        key: string,
+        timeWindow: number,
+        _max: number,
+        _continueExceeding: boolean,
+        _exponentialBackoff: boolean,
+        cb?: (err: Error | null, res: [number, number]) => void,
+      ) => {
         const current = sharedCounters.get(key);
+        let result: [number, number];
         if (!current) {
           sharedCounters.set(key, { value: 1, pttl: timeWindow });
-          return [1, timeWindow];
+          result = [1, timeWindow];
+        } else {
+          current.value += 1;
+          result = [current.value, current.pttl];
         }
-        current.value += 1;
-        return [current.value, current.pttl];
+        if (typeof cb === "function") {
+          cb(null, result);
+          return undefined;
+        }
+        return Promise.resolve(result);
       },
       quit: vi.fn(async () => "OK"),
     });

@@ -3,16 +3,14 @@ import { positiveStellarAmountSchema } from "./common";
 
 export const vaultTypeParamsSchema = z.object({
   type: z.enum(["savings", "investment"], {
-    errorMap: () => ({
-      message: "Invalid vault type. Must be one of: savings, investment",
-    }),
+    error: "Invalid vault type. Must be one of: savings, investment",
   }),
 });
 
 export const vaultAssetSchema = z.preprocess(
   (val) => (typeof val === "string" ? val.trim().toLowerCase() : val),
   z.enum(["xlm", "usdc"], {
-    errorMap: () => ({ message: "asset must be either xlm or usdc" }),
+    error: "asset must be either xlm or usdc",
   }),
 );
 
@@ -26,10 +24,11 @@ const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 export const vaultWithdrawBodySchema = z.object({
   signedTxXdr: z
     .string({
-      required_error:
-        "Cryptographic authorization required: Vault withdrawals must be signed using your connected Web3 wallet (Varial). " +
-        "Call /api/vault/:type/withdraw/prepare to prepare the unsigned transaction, sign with Varial, and submit signedTxXdr.",
-      invalid_type_error: "signedTxXdr must be a base64 XDR string",
+      error: (issue) =>
+        issue.input === undefined
+          ? "Cryptographic authorization required: Vault withdrawals must be signed using your connected Web3 wallet (Varial). " +
+            "Call /api/vault/:type/withdraw/prepare to prepare the unsigned transaction, sign with Varial, and submit signedTxXdr."
+          : "signedTxXdr must be a base64 XDR string",
     })
     .trim()
     .min(1, "signedTxXdr cannot be empty")

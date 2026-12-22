@@ -190,6 +190,13 @@ let _client: RedisClient | null = null;
 let _ioredis: IORedis | null = null;
 
 /**
+ * Override the cached Redis/Valkey client (intended for unit tests).
+ */
+export function setRedisClientForTest(client: RedisClient | null): void {
+  _client = client;
+}
+
+/**
  * Return the unified Redis/Valkey client:
  *   1. Prioritize TCP `REDIS_URL` via `ioredis` (self-hosted Valkey 8 / Redis).
  *   2. Automatically fall back to `@upstash/redis` when REST env vars are provided.

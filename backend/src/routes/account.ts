@@ -4,6 +4,8 @@ import { verifyAuth } from "../middleware/auth";
 import { getDb } from "../lib/db";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
+import { parseBody } from "../schemas/common";
+import { updateAccountBodySchema } from "../schemas/account";
 
 const log = createChildLogger("routes:account");
 

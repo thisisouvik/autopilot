@@ -5,7 +5,7 @@ export const transactionsQuerySchema = z.object({
     .preprocess(
       (val) => (typeof val === "string" ? val.trim().toUpperCase() : val),
       z.enum(["XLM", "USDC"], {
-        errorMap: () => ({ message: "asset must be either XLM or USDC" }),
+        error: "asset must be either XLM or USDC",
       }),
     )
     .optional(),
@@ -13,7 +13,7 @@ export const transactionsQuerySchema = z.object({
     .preprocess(
       (val) => (typeof val === "string" ? val.trim().toLowerCase() : val),
       z.enum(["save", "invest", "buffer"], {
-        errorMap: () => ({ message: "type must be one of: save, invest, buffer" }),
+        error: "type must be one of: save, invest, buffer",
       }),
     )
     .optional(),

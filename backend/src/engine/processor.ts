@@ -32,51 +32,46 @@ import {
 import { checkSpendingLimit, recordSpend, rollbackSpend } from "./limitGuard";
 import { PAYMENT_QUEUE_NAME, PaymentJobData, CronJobData, CRON_QUEUE_NAME, getConnectionOptions } from "./queue";
 
-// ── Helpers ───────────────────────────────────────────────────────────────
+const log = createChildLogger("processor");
 
-/** Assets the engine can move on a rule execution. */
 export type SupportedAsset = "XLM" | "USDC";
 
+export const DEFAULT_MAX_RULES_PER_USER = 20;
+
 /**
- * Horizon reports assets as "XLM" (native) or "CODE:ISSUER".
- * Returns the supported asset code, or null for assets we can't execute against.
+ * Parse an asset identifier string (e.g. "XLM", "USDC:G...") into supported asset code.
  */
 export function parseAssetCode(asset: string): SupportedAsset | null {
   const code = asset === "XLM" ? "XLM" : asset.split(":")[0]?.toUpperCase();
   return code === "XLM" || code === "USDC" ? code : null;
 }
 
-export function doesPaymentMatchTrigger(trigger: string, asset: string): boolean {
-  const t = trigger.toLowerCase();
+export interface RuleExecutionResult {
+  ruleId: string;
+  status: "executed" | "failed" | "blocked" | "skipped";
+  txHash?: string;
+  amount?: string;
+  asset?: SupportedAsset | null;
+  destination?: string | null;
+  reason?: string;
+  error?: string;
+}
 
-  // Unsupported assets (arbitrary tokens) can never be executed against.
-  const assetCode = parseAssetCode(asset);
-  if (!assetCode) return false;
+export interface ProcessPaymentResult {
+  skipped?: boolean;
+  reason?: string;
+  processed?: number;
+  results?: RuleExecutionResult[];
+}
 
-  const matchesTrigger =
-    t.includes("every payment") ||
-    t.includes("payment received") ||
-    t.includes("payment") ||
-    t.includes("receive") ||
-    t.includes("received") ||
-    t.includes("incoming") ||
-    t.includes("deposit") ||
-    t.includes("salary") ||
-    t.includes("income") ||
-    t.includes("transfer") ||
-    t.includes("xlm") ||
-    t.includes("usdc");
-
-  if (!matchesTrigger) return false;
-
-  // A trigger naming one asset only fires for that asset; a generic trigger
-  // ("every payment", "salary", …) fires for any supported asset.
-  const namesXLM = t.includes("xlm");
-  const namesUSDC = t.includes("usdc");
-  if (namesXLM && !namesUSDC) return assetCode === "XLM";
-  if (namesUSDC && !namesXLM) return assetCode === "USDC";
-
-  return true;
+export interface ProcessCronResult {
+  status: "executed" | "blocked" | "skipped" | "failed";
+  txHash?: string;
+  amount?: string;
+  reason?: string;
+  skipped?: boolean;
+  destination?: string | null;
+  error?: string;
 }
 
 /**
@@ -111,9 +106,23 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
   if (rules.length === 0) return { skipped: true, reason: "no_rules" };
 
   const user = userRows[0];
-  const dailyLimit  = user.dailyLimit  ? parseFloat(user.dailyLimit)  : null;
-  const weeklyLimit = user.weeklyLimit ? parseFloat(user.weeklyLimit) : null;
-  const paymentAmount = parseFloat(amount);
+  const dailyLimitStroops =
+    user.dailyLimit !== null && user.dailyLimit !== undefined && String(user.dailyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.dailyLimit), STELLAR_DECIMALS)
+      : null;
+  const weeklyLimitStroops =
+    user.weeklyLimit !== null && user.weeklyLimit !== undefined && String(user.weeklyLimit).trim() !== ""
+      ? parseToBaseUnits(String(user.weeklyLimit), STELLAR_DECIMALS)
+      : null;
+  let paymentStroops: bigint;
+  try {
+    paymentStroops = toBaseUnits(String(amount), STELLAR_DECIMALS);
+  } catch {
+    return { skipped: true, reason: "invalid_payment_amount" };
+  }
+  if (paymentStroops <= 0n) {
+    return { skipped: true, reason: "non_positive_payment_amount" };
+  }
   // Rules execute in the same asset that was received.
   const assetCode = parseAssetCode(asset);
 
@@ -135,15 +144,20 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     ruleLog.debug({ trigger: rule.trigger, triggerMatches }, "Evaluated rule trigger");
     if (!triggerMatches) continue;
 
-    const execAmount = (rule.isPercentage as boolean)
-      ? (parseFloat(rule.amount) / 100) * paymentAmount
-      : parseFloat(rule.amount);
+    const ruleAmountRaw = String(rule.amount);
+    let execStroops: bigint;
+    try {
+      execStroops = rule.isPercentage
+        ? percentageOf(paymentStroops, ruleAmountRaw)
+        : toBaseUnits(ruleAmountRaw, STELLAR_DECIMALS);
+    } catch (amountErr: any) {
+      console.warn(`[Processor] ⚠ Invalid rule amount "${ruleAmountRaw}" for rule ${rule.id}:`, amountErr?.message);
+      continue;
+    }
 
-    console.log(`[Processor] 💰 Exec: ${execAmount} ${assetCode} (${rule.isPercentage ? `${rule.amount}%` : "flat"} of ${paymentAmount})`);
-
-    if (execAmount <= 0.0000001) { console.log("[Processor] ⚠ Amount too small — skipping"); continue; }
-    if (execAmount > paymentAmount) {
-      console.log(`[Processor] ⚠ Rule amount ${execAmount} > payment ${paymentAmount} — skipping`);
+    if (execStroops <= 0n) {
+      ruleLog.info("Amount too small — skipping");
+      recordRuleExecution("skipped", assetCode);
       continue;
     }
 
@@ -205,7 +219,7 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
     }
 
     const memo = (rule.memo as string | null) ?? `AutoPilot:${action}`.slice(0, 28);
-    console.log(`[Processor] 🚀 Sending ${execAmountStr} ${assetCode} → ${destination.slice(0, 8)}… (${action})`);
+    ruleLog.info({ execAmountStr, assetCode, action, destinationPrefix: destination.slice(0, 8) }, "Submitting rule transaction");
 
     try {
       // assetCode is non-null here — doesPaymentMatchTrigger() rejects unsupported assets.
@@ -251,7 +265,8 @@ export async function processPaymentDirect(data: PaymentJobData): Promise<Proces
         try { await recordSpend(userId, execStroops); } catch {}
       }
 
-      console.log(`[Processor] ✅ Rule "${rule.action}" | ${execAmountStr} ${assetCode} → vault | tx: ${txHash.slice(0, 20)}…`);
+      ruleLog.info({ action, execAmountStr, assetCode, txHash }, "Rule executed");
+      recordRuleExecution("executed", assetCode);
       results.push({ ruleId: rule.id, status: "executed", txHash, amount: execAmountStr, asset: assetCode, destination });
 
     } catch (txErr: any) {

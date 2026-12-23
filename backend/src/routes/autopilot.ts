@@ -7,6 +7,8 @@ import { processPaymentDirect } from "../engine/processor";
 import { getHorizon } from "../stellar/horizon";
 import { buildPage, parseDateRange, parsePagination } from "../lib/pagination";
 import { createChildLogger } from "../lib/logger";
+import { parseBody } from "../schemas/common";
+import { autopilotMonitorBodySchema } from "../schemas/autopilot";
 
 const log = createChildLogger("routes:autopilot");
 
@@ -110,7 +112,7 @@ export default async function autopilotRoutes(server: FastifyInstance) {
             amount: payment.amount,
             asset: payment.asset || "XLM",
             from: payment.from,
-            timestamp: payment.createdAt || new Date().toISOString(),
+            createdAt: payment.createdAt || new Date().toISOString(),
           });
 
           if (outcome.results && outcome.results.length > 0) {

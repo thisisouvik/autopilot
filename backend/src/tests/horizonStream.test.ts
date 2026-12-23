@@ -33,6 +33,8 @@ vi.mock("../engine/processor", () => ({
 }));
 
 vi.mock("../engine/queue", () => ({
+  PAYMENT_QUEUE_NAME: "autopilot-payment-events",
+  CRON_QUEUE_NAME: "autopilot-cron-rules",
   getPaymentQueue: () => ({ add: mockQueueAdd }),
 }));
 

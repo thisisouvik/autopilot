@@ -2,7 +2,7 @@ import { z } from "zod";
 import { positiveStellarAmountSchema } from "./common";
 
 export const accountPlanSchema = z.enum(["free", "premium", "pro"], {
-  errorMap: () => ({ message: "plan must be one of: free, premium, pro" }),
+  error: "plan must be one of: free, premium, pro",
 });
 
 export const updateAccountBodySchema = z

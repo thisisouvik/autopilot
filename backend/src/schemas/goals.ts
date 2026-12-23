@@ -20,7 +20,7 @@ export const goalAssetSchema = z
     const parsed = parseRuleAsset(val);
     if (!parsed) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "asset must be either XLM or USDC",
       });
       return z.NEVER;
@@ -31,8 +31,8 @@ export const goalAssetSchema = z
 export const createGoalBodySchema = z.object({
   name: z
     .string({
-      required_error: "Goal name is required.",
-      invalid_type_error: "Goal name must be a string.",
+      error: (issue) =>
+        issue.input === undefined ? "Goal name is required." : "Goal name must be a string.",
     })
     .trim()
     .min(1, "Goal name is required.")
@@ -40,7 +40,7 @@ export const createGoalBodySchema = z.object({
   targetAmount: positiveStellarAmountSchema("targetAmount"),
   emoji: z
     .string({
-      invalid_type_error: "emoji must be a string",
+      error: "emoji must be a string",
     })
     .trim()
     .max(16, "emoji must be 16 characters or fewer")
@@ -53,7 +53,7 @@ export const updateGoalBodySchema = z
   .object({
     linkedRuleId: z
       .string({
-        invalid_type_error: "linkedRuleId must be a string or null",
+        error: "linkedRuleId must be a string or null",
       })
       .trim()
       .uuid("Invalid linkedRuleId format")

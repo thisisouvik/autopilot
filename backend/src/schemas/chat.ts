@@ -15,8 +15,8 @@ export const CHAT_ADVICE_MAX_LENGTH = 2000;
 export const chatRequestBodySchema = z.object({
   message: z
     .string({
-      required_error: "A message is required.",
-      invalid_type_error: "Message must be a string.",
+      error: (issue) =>
+        issue.input === undefined ? "A message is required." : "Message must be a string.",
     })
     .trim()
     .min(CHAT_MESSAGE_MIN_LENGTH, "A message is required.")
@@ -36,7 +36,7 @@ const aiRuleAssetSchema = z
     const parsed = parseRuleAsset(val);
     if (!parsed) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "AI rule asset must be XLM or USDC",
       });
       return z.NEVER;
@@ -48,8 +48,8 @@ const aiRuleIntentBaseSchema = z.object({
   kind: z.literal("rule"),
   trigger: z
     .string({
-      required_error: "AI rule trigger is required",
-      invalid_type_error: "AI rule trigger must be a string",
+      error: (issue) =>
+        issue.input === undefined ? "AI rule trigger is required" : "AI rule trigger must be a string",
     })
     .trim()
     .min(1, "AI rule trigger cannot be empty")
@@ -57,13 +57,15 @@ const aiRuleIntentBaseSchema = z.object({
   action: ruleActionSchema,
   amount: positiveStellarAmountSchema("amount"),
   isPercentage: z.boolean({
-    required_error: "AI rule isPercentage flag is required",
-    invalid_type_error: "AI rule isPercentage must be a boolean",
+    error: (issue) =>
+      issue.input === undefined
+        ? "AI rule isPercentage flag is required"
+        : "AI rule isPercentage must be a boolean",
   }),
   asset: aiRuleAssetSchema,
   description: z
     .string({
-      invalid_type_error: "AI rule description must be a string",
+      error: "AI rule description must be a string",
     })
     .trim()
     .min(1, "AI rule description cannot be empty")
@@ -76,7 +78,7 @@ const aiRuleIntentBaseSchema = z.object({
 export const aiRuleIntentSchema = aiRuleIntentBaseSchema.superRefine((data, ctx) => {
   if (data.isPercentage && data.amount > 100) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["amount"],
       message: "Percentage rule amount must not exceed 100",
     });
@@ -87,8 +89,8 @@ export const aiAdviceIntentSchema = z.object({
   kind: z.literal("advice"),
   message: z
     .string({
-      required_error: "Advice message is required",
-      invalid_type_error: "Advice message must be a string",
+      error: (issue) =>
+        issue.input === undefined ? "Advice message is required" : "Advice message must be a string",
     })
     .trim()
     .min(1, "Advice message cannot be empty")
@@ -103,7 +105,7 @@ export const chatAiOutputSchema = z
   .superRefine((data, ctx) => {
     if (data.kind === "rule" && data.isPercentage && data.amount > 100) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["amount"],
         message: "Percentage rule amount must not exceed 100",
       });

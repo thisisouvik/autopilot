@@ -11,6 +11,8 @@
 
 import { Horizon, Asset } from "@stellar/stellar-sdk";
 import { recordRpcError } from "../lib/metrics";
+import { CircuitBreaker } from "../lib/circuitBreaker";
+import { safeCacheGet, safeCacheSet } from "../lib/cache";
 import {
   HORIZON_URL as CONFIG_HORIZON_URL,
   NETWORK_PASSPHRASE as CONFIG_NETWORK_PASSPHRASE,

@@ -20,6 +20,7 @@ import { startEngine } from "./engine/index";
 import { validateEnv } from "./config/env";
 import { FASTIFY_REQUEST_ID_OPTIONS, logger } from "./lib/logger";
 import { registerHttpMetricsHooks } from "./lib/metrics";
+import { resolveRateLimitKey, resolveTierMax } from "./lib/rateLimit";
 import {
   FASTIFY_LIMITS,
   SHUTDOWN_TIMEOUT_MS,

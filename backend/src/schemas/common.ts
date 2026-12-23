@@ -27,7 +27,7 @@ export interface ValidationErrorResponse {
 }
 
 export function formatZodError(error: ZodError): ValidationErrorResponse {
-  const flattened = error.flatten();
+  const flattened = z.flattenError(error);
   const issues: ValidationIssue[] = error.issues.map((issue) => ({
     path: issue.path.length > 0 ? issue.path.join(".") : "_root",
     message: issue.message,
@@ -37,7 +37,7 @@ export function formatZodError(error: ZodError): ValidationErrorResponse {
   return {
     error: issues[0]?.message ?? "Validation failed",
     details: {
-      fieldErrors: flattened.fieldErrors,
+      fieldErrors: flattened.fieldErrors as Record<string, string[] | undefined>,
       formErrors: flattened.formErrors,
     },
     issues,
@@ -56,7 +56,7 @@ export function sendValidationError(
 }
 
 export function parseParams<T>(
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
   params: unknown,
   reply: ValidationReply,
 ): { ok: true; data: T } | { ok: false } {
@@ -69,7 +69,7 @@ export function parseParams<T>(
 }
 
 export function parseQuery<T>(
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
   query: unknown,
   reply: ValidationReply,
 ): { ok: true; data: T } | { ok: false } {
@@ -82,7 +82,7 @@ export function parseQuery<T>(
 }
 
 export function parseBody<T>(
-  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+  schema: z.ZodType<T>,
   body: unknown,
   reply: ValidationReply,
   extraOnError?: (error: ZodError) => Record<string, unknown> | undefined,
@@ -173,12 +173,12 @@ function validateStellarAmountValue(
 export function positiveStellarAmountSchema(
   fieldName = "amount",
   max = MAX_STELLAR_AMOUNT,
-): z.ZodEffects<z.ZodTypeAny, number, unknown> {
+) {
   return z.unknown().transform((val, ctx) => {
     const result = validateStellarAmountValue(val, { fieldName, allowZero: false, max });
     if (!result.ok) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: result.error,
       });
       return z.NEVER;
@@ -190,12 +190,12 @@ export function positiveStellarAmountSchema(
 export function nonNegativeStellarAmountSchema(
   fieldName = "amount",
   max = MAX_STELLAR_AMOUNT,
-): z.ZodEffects<z.ZodTypeAny, number, unknown> {
+) {
   return z.unknown().transform((val, ctx) => {
     const result = validateStellarAmountValue(val, { fieldName, allowZero: true, max });
     if (!result.ok) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: result.error,
       });
       return z.NEVER;
@@ -206,8 +206,7 @@ export function nonNegativeStellarAmountSchema(
 
 export const stellarPublicKeySchema = z
   .string({
-    required_error: "publicKey is required",
-    invalid_type_error: "publicKey must be a string",
+    error: (issue) => (issue.input === undefined ? "publicKey is required" : "publicKey must be a string"),
   })
   .trim()
   .min(1, "publicKey is required")
@@ -218,8 +217,7 @@ export const stellarPublicKeySchema = z
 export function uuidSchema(label = "id") {
   return z
     .string({
-      required_error: `${label} is required`,
-      invalid_type_error: `${label} must be a string`,
+      error: (issue) => (issue.input === undefined ? `${label} is required` : `${label} must be a string`),
     })
     .trim()
     .uuid(`Invalid ${label} format`);
@@ -227,7 +225,7 @@ export function uuidSchema(label = "id") {
 
 export const stellarMemoSchema = z
   .string({
-    invalid_type_error: "memo must be a string",
+    error: "memo must be a string",
   })
   .trim()
   .refine(

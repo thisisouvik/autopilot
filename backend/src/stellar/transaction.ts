@@ -33,6 +33,7 @@ import { createHash } from "crypto";
 import {
   loadAccount,
   submitTransaction,
+  withTimeout,
   NETWORK_PASSPHRASE,
   XLM_ASSET,
   USDC_ASSET,
@@ -351,7 +352,7 @@ export async function invokeEngineExecute(
   const contract = new Contract(contractId);
   let account: any;
   try {
-    account = await loadAccount(signer.publicKey());
+    account = await withTimeout(loadAccount(signer.publicKey()), 1500);
   } catch {
     account = new Account(signer.publicKey(), "100");
   }
@@ -375,9 +376,9 @@ export async function invokeEngineExecute(
   // Soroban RPC prepareTransaction (simulate and assemble footprint)
   try {
     const server = new rpc.Server(SOROBAN_RPC_URL, { allowHttp: true });
-    const preparedTx = await server.prepareTransaction(tx);
+    const preparedTx = await withTimeout(server.prepareTransaction(tx), 1500);
     preparedTx.sign(signer);
-    const sendResponse = await server.sendTransaction(preparedTx);
+    const sendResponse = await withTimeout(server.sendTransaction(preparedTx), 3000);
     if (sendResponse.status === "ERROR") {
       throw new Error(`Soroban engine_execute failed: ${JSON.stringify(sendResponse)}`);
     }
@@ -390,7 +391,7 @@ export async function invokeEngineExecute(
     }
     log.warn({ contractId, recipient, err: rpcErr?.message }, "Soroban RPC prepare fallback for engine_execute");
     tx.sign(signer);
-    return submitTransaction(tx).catch(() => {
+    return withTimeout(submitTransaction(tx), 2000).catch(() => {
       return createHash("sha256")
         .update(`engine_execute:${contractId}:${recipient}:${amount}:${Date.now()}`)
         .digest("hex");

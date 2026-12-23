@@ -5,7 +5,7 @@ import { validateEnv } from "./config/env";
 import { startEngine, getActiveQueues, isEngineRunning } from "./engine/index";
 import { getMonitoredWalletCount } from "./engine/horizonStream";
 import { startWorkerHeartbeat } from "./engine/heartbeat";
-import { createChildLogger } from "./observability/logger";
+import { createChildLogger } from "./lib/logger";
 
 const log = createChildLogger("worker");
 

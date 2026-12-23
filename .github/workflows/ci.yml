@@ -114,9 +114,21 @@ jobs:
         working-directory: contracts
 
       - name: Install stellar-cli
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          STELLAR_VERSION=$(curl -sSL https://api.github.com/repos/stellar/stellar-cli/releases/latest | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/')
-          curl -sSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_VERSION}/stellar-cli-${STELLAR_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
+          set -euo pipefail
+          STELLAR_TAG=$(gh release view --repo stellar/stellar-cli --json tagName --jq '.tagName' 2>/dev/null || true)
+          if [ -z "$STELLAR_TAG" ]; then
+            EFFECTIVE_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/stellar/stellar-cli/releases/latest)
+            STELLAR_TAG="${EFFECTIVE_URL##*/}"
+          fi
+          STELLAR_VERSION="${STELLAR_TAG#v}"
+          if ! [[ "$STELLAR_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Failed to resolve stellar-cli version (got: '$STELLAR_TAG')" >&2
+            exit 1
+          fi
+          curl -fsSL --retry 3 "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_VERSION}/stellar-cli-${STELLAR_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
           sudo mv stellar /usr/local/bin/stellar
           stellar --version
 

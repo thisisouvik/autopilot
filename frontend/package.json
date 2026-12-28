@@ -39,7 +39,7 @@
     "eslint-config-next": "^16.5.3",
     "prisma": "6.19.3",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^7"
   },
   "overrides": {
     "axios": "^1.21.0",

@@ -29,7 +29,7 @@
   "description": "",
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/node-cron": "^3.0.11",
+    "@types/node-cron": "^4.6.0",
     "@vitest/coverage-v8": "^5.1.1",
     "ts-node": "^10.9.2",
     "tsup": "^9.0.0",

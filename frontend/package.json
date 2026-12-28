@@ -19,7 +19,7 @@
     "@stellar/varial-sdk": "^7.0.0",
     "@types/ws": "^8.18.1",
     "@vercel/analytics": "^2.0.1",
-    "framer-motion": "^14.14.0",
+    "framer-motion": "^15.0.3",
     "geist": "^1.9.2",
     "jose": "^6.2.3",
     "lucide-react": "^1.76.0",
